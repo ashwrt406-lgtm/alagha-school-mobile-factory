@@ -268,6 +268,7 @@ async function main() {
       __VERSION_CODE__: String(versionCode),
       __SCHOOL_URL__: escapeStringLiteral(schoolUrl),
       __SCHOOL_HOST__: escapeStringLiteral(schoolHost),
+      __SCHOOL_SLUG__: slug,
       __SCHOOL_NAME_SWIFT__: escapeStringLiteral(schoolName),
       __SCHOOL_NAME_XML__: escapePlistXml(schoolName),
       __PRIMARY_HEX__: primaryHex,

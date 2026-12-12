@@ -15,6 +15,7 @@ android {
 
         buildConfigField "String", "SCHOOL_URL", "\"__SCHOOL_URL__\""
         buildConfigField "String", "SCHOOL_HOST", "\"__SCHOOL_HOST__\""
+        buildConfigField "String", "SCHOOL_SLUG", "\"__SCHOOL_SLUG__\""
         buildConfigField "String", "SCHOOL_NAME", "\"__SCHOOL_NAME_JAVA__\""
         buildConfigField "String", "PRIMARY_HEX", "\"__PRIMARY_HEX__\""
         buildConfigField "String", "SOFT_TINT_HEX", "\"__SOFT_TINT_HEX__\""
@@ -63,4 +64,5 @@ dependencies {
     implementation 'androidx.activity:activity:1.9.3'
     implementation 'androidx.core:core:1.15.0'
     implementation 'androidx.webkit:webkit:1.12.1'
+    implementation 'androidx.work:work-runtime:2.9.1'
 }

@@ -15,11 +15,13 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
+import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
@@ -53,8 +55,12 @@ import androidx.core.view.WindowInsetsControllerCompat;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class MainActivity extends AppCompatActivity {
+
+    private static final ExecutorService PUSH_EXECUTOR = Executors.newSingleThreadExecutor();
 
     private WebView webView;
     private LinearLayout splashOverlay;
@@ -64,6 +70,11 @@ public class MainActivity extends AppCompatActivity {
     private boolean firstLoadFinished = false;
     private int primaryColor;
     private int softTintColor;
+    private boolean hasPendingPushRequest = false;
+    private String pendingPollUrl = "";
+    private String pendingSchoolSlug = "";
+    private String pendingPollToken = "";
+    private long pendingLastEventId = 0L;
 
     private final ActivityResultLauncher<Intent> filePickerLauncher =
         registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
@@ -107,7 +118,16 @@ public class MainActivity extends AppCompatActivity {
         });
 
     private final ActivityResultLauncher<String> notificationPermissionLauncher =
-        registerForActivityResult(new ActivityResultContracts.RequestPermission(), ignored -> {});
+        registerForActivityResult(new ActivityResultContracts.RequestPermission(), granted -> {
+            if (!hasPendingPushRequest) return;
+            hasPendingPushRequest = false;
+            boolean allowed = Boolean.TRUE.equals(granted) && PushNotificationHelper.hasNotificationPermission(this);
+            if (allowed) {
+                completeNativePushActivation(pendingPollUrl, pendingSchoolSlug, pendingPollToken, pendingLastEventId);
+            } else {
+                deliverJsPushCallback(false, true);
+            }
+        });
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -149,7 +169,10 @@ public class MainActivity extends AppCompatActivity {
         settings.setDisplayZoomControls(false);
         settings.setUseWideViewPort(true);
         settings.setLoadWithOverviewMode(true);
-        settings.setUserAgentString(settings.getUserAgentString() + " AlaghaNativeApp/1.0 (Android)");
+        settings.setUserAgentString(settings.getUserAgentString() + " AlaghaNativeApp/2.0 (Android)");
+
+        PushNotificationHelper.ensureChannel(this);
+        webView.addJavascriptInterface(new NativePushBridge(), "AlaghaNativePush");
 
         CookieManager cookieManager = CookieManager.getInstance();
         cookieManager.setAcceptCookie(true);
@@ -303,9 +326,155 @@ public class MainActivity extends AppCompatActivity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        if (PushNotificationHelper.isEnabled(this)) {
+            PUSH_EXECUTOR.execute(() -> {
+                PushNotificationHelper.pollServerOnce(getApplicationContext());
+                PushNotificationHelper.scheduleBackgroundPolling(getApplicationContext());
+            });
+        }
+    }
+
+    @Override
     protected void onPause() {
         super.onPause();
         CookieManager.getInstance().flush();
+    }
+
+    private void completeNativePushActivation(
+        String pollUrl,
+        String schoolSlug,
+        String pollToken,
+        long lastEventId
+    ) {
+        PushNotificationHelper.saveRegistration(this, pollUrl, schoolSlug, pollToken, lastEventId, true);
+        PushNotificationHelper.scheduleBackgroundPolling(this);
+        PushNotificationHelper.showNotification(
+            this,
+            "تم تفعيل إشعارات " + BuildConfig.SCHOOL_NAME + " ✓",
+            "ستصلك إشعارات الرسائل والتبليغات والواجبات والدرجات تلقائياً حتى عند إغلاق التطبيق.",
+            BuildConfig.SCHOOL_URL,
+            "alagha-push-enabled"
+        );
+        deliverJsPushCallback(true, false);
+    }
+
+    private void deliverJsPushCallback(boolean granted, boolean denied) {
+        runOnUiThread(() -> {
+            if (webView == null) return;
+            String js = "window.__alaghaNativePushCallback && window.__alaghaNativePushCallback({ok:"
+                + granted + ",granted:" + granted + ",denied:" + denied + "});";
+            webView.evaluateJavascript(js, null);
+        });
+    }
+
+    private void openAppNotificationSettings() {
+        try {
+            Intent intent = new Intent();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                intent.setAction(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                intent.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+            } else {
+                intent.setAction(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                intent.setData(Uri.fromParts("package", getPackageName(), null));
+            }
+            startActivity(intent);
+        } catch (Throwable ignored) {}
+    }
+
+    private final class NativePushBridge {
+
+        @JavascriptInterface
+        public String getPlatform() {
+            return "android";
+        }
+
+        @JavascriptInterface
+        public String getDeviceId() {
+            return PushNotificationHelper.getOrCreateDeviceId(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public boolean hasPermission() {
+            return PushNotificationHelper.hasNotificationPermission(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public boolean isRegistered() {
+            return PushNotificationHelper.isEnabled(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public void requestPermissionAndEnable(
+            String pollUrl,
+            String schoolSlug,
+            String pollToken,
+            long lastEventId
+        ) {
+            runOnUiThread(() -> {
+                if (PushNotificationHelper.hasNotificationPermission(MainActivity.this)) {
+                    completeNativePushActivation(pollUrl, schoolSlug, pollToken, lastEventId);
+                    return;
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                    && ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED) {
+                    pendingPollUrl = pollUrl != null ? pollUrl : "";
+                    pendingSchoolSlug = schoolSlug != null ? schoolSlug : BuildConfig.SCHOOL_SLUG;
+                    pendingPollToken = pollToken != null ? pollToken : "";
+                    pendingLastEventId = lastEventId;
+                    hasPendingPushRequest = true;
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS);
+                } else {
+                    deliverJsPushCallback(false, true);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void syncRegistration(
+            String pollUrl,
+            String schoolSlug,
+            String pollToken,
+            long lastEventId
+        ) {
+            PUSH_EXECUTOR.execute(() -> {
+                if (!PushNotificationHelper.hasNotificationPermission(MainActivity.this)) {
+                    return;
+                }
+                PushNotificationHelper.saveRegistration(
+                    MainActivity.this,
+                    pollUrl,
+                    schoolSlug,
+                    pollToken,
+                    lastEventId,
+                    true
+                );
+                PushNotificationHelper.scheduleBackgroundPolling(MainActivity.this);
+            });
+        }
+
+        @JavascriptInterface
+        public void disablePush() {
+            PUSH_EXECUTOR.execute(() -> PushNotificationHelper.clearRegistration(MainActivity.this));
+        }
+
+        @JavascriptInterface
+        public void showNotification(String title, String body, String url, String tag) {
+            PUSH_EXECUTOR.execute(() -> PushNotificationHelper.showNotification(
+                MainActivity.this,
+                title,
+                body,
+                url,
+                tag
+            ));
+        }
+
+        @JavascriptInterface
+        public void openNotificationSettings() {
+            runOnUiThread(MainActivity.this::openAppNotificationSettings);
+        }
     }
 
     private String resolveStartUrl(Intent intent) {
