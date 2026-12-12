@@ -1,0 +1,3 @@
+-keepattributes *Annotation*
+-keepclassmembers class iq.edu.alagha.schoolapp.** { *; }
+-dontwarn android.webkit.**

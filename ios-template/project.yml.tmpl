@@ -1,0 +1,28 @@
+name: SchoolApp
+options:
+  bundleIdPrefix: iq.edu.alagha
+  deploymentTarget:
+    iOS: "15.0"
+  developmentLanguage: ar
+
+targets:
+  SchoolApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: SchoolApp
+        excludes:
+          - Resources/Info.plist
+    info:
+      path: SchoolApp/Resources/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: __IOS_BUNDLE_ID__
+        MARKETING_VERSION: "1.__VERSION_CODE__.0"
+        CURRENT_PROJECT_VERSION: "__VERSION_CODE__"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        DEVELOPMENT_LANGUAGE: ar
+        SUPPORTS_MACCATALYST: NO

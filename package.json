@@ -1,0 +1,10 @@
+{
+  "name": "alagha-school-mobile-factory",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Automated Native Android APK & iOS IPA Build Factory for Al-Agha Educational Platform Schools",
+  "dependencies": {
+    "sharp": "^0.33.5"
+  }
+}

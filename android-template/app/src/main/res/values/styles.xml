@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="colorPrimary">@color/school_primary</item>
+        <item name="colorPrimaryDark">@color/school_primary</item>
+        <item name="colorAccent">@color/school_primary</item>
+        <item name="android:windowBackground">@color/school_soft</item>
+    </style>
+</resources>

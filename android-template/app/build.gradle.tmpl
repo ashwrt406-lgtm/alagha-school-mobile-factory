@@ -1,0 +1,65 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'iq.edu.alagha.schoolapp'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "__APP_ID__"
+        minSdk 24
+        targetSdk 35
+        versionCode __VERSION_CODE__
+        versionName "1.__VERSION_CODE__.0"
+
+        buildConfigField "String", "SCHOOL_URL", "\"__SCHOOL_URL__\""
+        buildConfigField "String", "SCHOOL_HOST", "\"__SCHOOL_HOST__\""
+        buildConfigField "String", "SCHOOL_NAME", "\"__SCHOOL_NAME_JAVA__\""
+        buildConfigField "String", "PRIMARY_HEX", "\"__PRIMARY_HEX__\""
+        buildConfigField "String", "SOFT_TINT_HEX", "\"__SOFT_TINT_HEX__\""
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    signingConfigs {
+        release {
+            def ksFile = file("release.p12")
+            if (ksFile.exists() && System.getenv("ANDROID_KEYSTORE_PASSWORD")) {
+                storeFile ksFile
+                storeType "PKCS12"
+                storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("ANDROID_KEY_ALIAS") ?: "alagha"
+                keyPassword System.getenv("ANDROID_KEY_PASSWORD") ?: System.getenv("ANDROID_KEYSTORE_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            def ksFile = file("release.p12")
+            if (ksFile.exists() && System.getenv("ANDROID_KEYSTORE_PASSWORD")) {
+                signingConfig signingConfigs.release
+            } else {
+                signingConfig signingConfigs.debug
+            }
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'androidx.activity:activity:1.9.3'
+    implementation 'androidx.core:core:1.15.0'
+    implementation 'androidx.webkit:webkit:1.12.1'
+}
