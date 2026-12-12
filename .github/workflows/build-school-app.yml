@@ -119,6 +119,11 @@ jobs:
         run: |
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > android-build/app/release.p12
           ls -lh android-build/app/release.p12
+          ACTUAL_ALIAS=$(keytool -list -keystore android-build/app/release.p12 -storetype PKCS12 -storepass "$ANDROID_KEYSTORE_PASSWORD" | awk -F',' '/PrivateKeyEntry/{print $1; exit}')
+          if [ -n "$ACTUAL_ALIAS" ]; then
+            echo "ANDROID_KEY_ALIAS=${ACTUAL_ALIAS}" >> "$GITHUB_ENV"
+            echo "Detected keystore PrivateKeyEntry alias cleanly."
+          fi
 
       - name: Compile & Sign Release APK
         run: |
