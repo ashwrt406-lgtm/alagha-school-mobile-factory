@@ -17,6 +17,7 @@ import android.media.AudioAttributes;
 import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.PowerManager;
 import android.os.SystemClock;
 
 import androidx.core.app.NotificationCompat;
@@ -25,6 +26,7 @@ import androidx.core.content.ContextCompat;
 import androidx.work.Constraints;
 import androidx.work.ExistingPeriodicWorkPolicy;
 import androidx.work.NetworkType;
+import androidx.work.OneTimeWorkRequest;
 import androidx.work.PeriodicWorkRequest;
 import androidx.work.WorkManager;
 
@@ -51,9 +53,12 @@ public final class PushNotificationHelper {
     private static final String KEY_DEVICE_ID = "device_id";
 
     public static final String CHANNEL_ID = "alagha_school_alerts_v1";
+    public static final String SERVICE_CHANNEL_ID = "alagha_push_service_status_v1";
     private static final String WORK_NAME = "alagha_school_push_poll_work";
     private static final int ALARM_REQUEST_CODE = 77101;
-    private static final long ALARM_INTERVAL_MS = 60_000L;
+    private static final int SERVICE_CONTENT_REQUEST_CODE = 77102;
+    private static final long ALARM_INTERVAL_CONNECTED_MS = 180_000L;
+    private static final long ALARM_INTERVAL_FALLBACK_MS = 60_000L;
 
     private static final Object POLL_LOCK = new Object();
 
@@ -70,7 +75,7 @@ public final class PushNotificationHelper {
             return existing;
         }
         String created = UUID.randomUUID().toString();
-        p.edit().putString(KEY_DEVICE_ID, created).apply();
+        p.edit().putString(KEY_DEVICE_ID, created).commit();
         return created;
     }
 
@@ -79,6 +84,51 @@ public final class PushNotificationHelper {
         return p.getBoolean(KEY_ENABLED, false)
             && !p.getString(KEY_POLL_TOKEN, "").isEmpty()
             && !p.getString(KEY_POLL_URL, "").isEmpty();
+    }
+
+    public static String getPollUrl(Context context) {
+        return prefs(context).getString(KEY_POLL_URL, "");
+    }
+
+    public static String getPollToken(Context context) {
+        return prefs(context).getString(KEY_POLL_TOKEN, "");
+    }
+
+    public static String getSchoolSlug(Context context) {
+        return prefs(context).getString(KEY_SCHOOL_SLUG, BuildConfig.SCHOOL_SLUG);
+    }
+
+    public static long getLastEventId(Context context) {
+        return prefs(context).getLong(KEY_LAST_EVENT_ID, 0L);
+    }
+
+    public static String buildWebSocketUrl(Context context) {
+        String pollUrl = getPollUrl(context);
+        if (pollUrl == null || pollUrl.trim().isEmpty()) return "";
+        String wsUrl = pollUrl.trim();
+        if (wsUrl.startsWith("https://")) {
+            wsUrl = "wss://" + wsUrl.substring("https://".length());
+        } else if (wsUrl.startsWith("http://")) {
+            wsUrl = "ws://" + wsUrl.substring("http://".length());
+        }
+        int qIdx = wsUrl.indexOf('?');
+        if (qIdx >= 0) {
+            wsUrl = wsUrl.substring(0, qIdx);
+        }
+        if (wsUrl.endsWith("/api/push/native/poll")) {
+            wsUrl = wsUrl.substring(0, wsUrl.length() - "/api/push/native/poll".length()) + "/ws/native-push";
+        } else if (!wsUrl.endsWith("/ws/native-push")) {
+            try {
+                URL parsed = new URL(pollUrl.trim());
+                String scheme = "http".equalsIgnoreCase(parsed.getProtocol()) ? "ws" : "wss";
+                int port = parsed.getPort();
+                String hostPort = port > 0 ? (parsed.getHost() + ":" + port) : parsed.getHost();
+                wsUrl = scheme + "://" + hostPort + "/ws/native-push";
+            } catch (Throwable ignored) {
+                return "";
+            }
+        }
+        return wsUrl + "?after=" + getLastEventId(context);
     }
 
     public static boolean hasNotificationPermission(Context context) {
@@ -92,37 +142,103 @@ public final class PushNotificationHelper {
         return NotificationManagerCompat.from(appCtx).areNotificationsEnabled();
     }
 
+    public static boolean isIgnoringBatteryOptimizations(Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true;
+        try {
+            PowerManager pm = (PowerManager) context.getApplicationContext().getSystemService(Context.POWER_SERVICE);
+            return pm != null && pm.isIgnoringBatteryOptimizations(context.getApplicationContext().getPackageName());
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
     public static void ensureChannel(Context context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
         Context appCtx = context.getApplicationContext();
         NotificationManager nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm == null) return;
-        if (nm.getNotificationChannel(CHANNEL_ID) != null) return;
 
-        NotificationChannel channel = new NotificationChannel(
-            CHANNEL_ID,
-            "إشعارات " + BuildConfig.SCHOOL_NAME,
-            NotificationManager.IMPORTANCE_HIGH
-        );
-        channel.setDescription("إشعارات الرسائل والتبليغات والواجبات والدرجات لـ " + BuildConfig.SCHOOL_NAME);
-        channel.enableVibration(true);
-        channel.setVibrationPattern(new long[]{0, 180, 90, 180});
-        channel.enableLights(true);
-        channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+        if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+            NotificationChannel channel = new NotificationChannel(
+                CHANNEL_ID,
+                "إشعارات " + BuildConfig.SCHOOL_NAME,
+                NotificationManager.IMPORTANCE_HIGH
+            );
+            channel.setDescription("إشعارات الرسائل والتبليغات والواجبات والدرجات لـ " + BuildConfig.SCHOOL_NAME);
+            channel.enableVibration(true);
+            channel.setVibrationPattern(new long[]{0, 180, 90, 180});
+            channel.enableLights(true);
+            channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
 
-        Uri soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
-        if (soundUri != null) {
-            AudioAttributes attrs = new AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                .build();
-            channel.setSound(soundUri, attrs);
+            Uri soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+            if (soundUri != null) {
+                AudioAttributes attrs = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build();
+                channel.setSound(soundUri, attrs);
+            }
+
+            nm.createNotificationChannel(channel);
         }
 
-        nm.createNotificationChannel(channel);
+        if (nm.getNotificationChannel(SERVICE_CHANNEL_ID) == null) {
+            NotificationChannel svcChannel = new NotificationChannel(
+                SERVICE_CHANNEL_ID,
+                "خدمة استلام الإشعارات الفورية",
+                NotificationManager.IMPORTANCE_MIN
+            );
+            svcChannel.setDescription("إبقاء الاتصال الفوري مفعّلاً لاستلام إشعارات " + BuildConfig.SCHOOL_NAME + " حتى عند إغلاق التطبيق");
+            svcChannel.setShowBadge(false);
+            svcChannel.enableVibration(false);
+            svcChannel.enableLights(false);
+            svcChannel.setSound(null, null);
+            svcChannel.setLockscreenVisibility(Notification.VISIBILITY_SECRET);
+            nm.createNotificationChannel(svcChannel);
+        }
     }
 
-    public static void saveRegistration(
+    public static Notification buildServiceNotification(Context context) {
+        Context appCtx = context.getApplicationContext();
+        ensureChannel(appCtx);
+
+        Intent openIntent = new Intent(appCtx, MainActivity.class);
+        openIntent.setAction(Intent.ACTION_MAIN);
+        openIntent.addCategory(Intent.CATEGORY_LAUNCHER);
+        openIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_NEW_TASK);
+
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            piFlags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        PendingIntent contentIntent = PendingIntent.getActivity(appCtx, SERVICE_CONTENT_REQUEST_CODE, openIntent, piFlags);
+
+        int accentColor = Color.parseColor("#10896B");
+        try {
+            accentColor = Color.parseColor(BuildConfig.PRIMARY_HEX);
+        } catch (Throwable ignored) {}
+
+        return new NotificationCompat.Builder(appCtx, SERVICE_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_notify)
+            .setColor(accentColor)
+            .setContentTitle(BuildConfig.SCHOOL_NAME)
+            .setContentText("متصل لاستلام الإشعارات الفورية")
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+            .setOngoing(true)
+            .setSilent(true)
+            .setShowWhen(false)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_DEFERRED)
+            .setContentIntent(contentIntent)
+            .build();
+    }
+
+    /**
+     * Persists native push registration synchronously to disk.
+     * @return true if the poll token changed (caller should reconnect active WebSocket).
+     */
+    public static boolean saveRegistration(
         Context context,
         String pollUrl,
         String schoolSlug,
@@ -130,35 +246,94 @@ public final class PushNotificationHelper {
         long lastEventId,
         boolean enabled
     ) {
-        SharedPreferences p = prefs(context);
-        String prevToken = p.getString(KEY_POLL_TOKEN, "");
-        long prevLastId = p.getLong(KEY_LAST_EVENT_ID, 0L);
-        long nextLastId = pollToken != null && pollToken.equals(prevToken)
-            ? Math.max(prevLastId, lastEventId)
-            : Math.max(0L, lastEventId);
+        synchronized (POLL_LOCK) {
+            SharedPreferences p = prefs(context);
+            String cleanToken = pollToken != null ? pollToken.trim() : "";
+            String prevToken = p.getString(KEY_POLL_TOKEN, "");
+            boolean tokenChanged = !cleanToken.equals(prevToken);
+            long prevLastId = p.getLong(KEY_LAST_EVENT_ID, 0L);
+            long nextLastId = !tokenChanged
+                ? Math.max(prevLastId, lastEventId)
+                : Math.max(0L, lastEventId);
 
-        p.edit()
-            .putBoolean(KEY_ENABLED, enabled)
-            .putString(KEY_POLL_URL, pollUrl != null ? pollUrl.trim() : "")
-            .putString(KEY_SCHOOL_SLUG, schoolSlug != null ? schoolSlug.trim() : BuildConfig.SCHOOL_SLUG)
-            .putString(KEY_POLL_TOKEN, pollToken != null ? pollToken.trim() : "")
-            .putLong(KEY_LAST_EVENT_ID, nextLastId)
-            .apply();
+            p.edit()
+                .putBoolean(KEY_ENABLED, enabled)
+                .putString(KEY_POLL_URL, pollUrl != null ? pollUrl.trim() : "")
+                .putString(KEY_SCHOOL_SLUG, schoolSlug != null ? schoolSlug.trim() : BuildConfig.SCHOOL_SLUG)
+                .putString(KEY_POLL_TOKEN, cleanToken)
+                .putLong(KEY_LAST_EVENT_ID, nextLastId)
+                .commit();
+            return tokenChanged;
+        }
+    }
+
+    public static boolean markEventDeliveredIfNewer(Context context, long eventId) {
+        synchronized (POLL_LOCK) {
+            if (eventId <= 0L) return true;
+            SharedPreferences p = prefs(context);
+            long prev = p.getLong(KEY_LAST_EVENT_ID, 0L);
+            if (eventId <= prev) {
+                return false;
+            }
+            p.edit().putLong(KEY_LAST_EVENT_ID, eventId).commit();
+            return true;
+        }
+    }
+
+    public static void advanceLastEventId(Context context, long nextId) {
+        synchronized (POLL_LOCK) {
+            if (nextId <= 0L) return;
+            SharedPreferences p = prefs(context);
+            long prev = p.getLong(KEY_LAST_EVENT_ID, 0L);
+            if (nextId > prev) {
+                p.edit().putLong(KEY_LAST_EVENT_ID, nextId).commit();
+            }
+        }
     }
 
     public static void clearRegistration(Context context) {
-        prefs(context).edit()
-            .putBoolean(KEY_ENABLED, false)
-            .remove(KEY_POLL_TOKEN)
-            .apply();
+        synchronized (POLL_LOCK) {
+            prefs(context).edit()
+                .putBoolean(KEY_ENABLED, false)
+                .remove(KEY_POLL_TOKEN)
+                .commit();
+        }
         cancelBackgroundPolling(context);
     }
 
+    public static void startPushService(Context context, boolean reconnect) {
+        Context appCtx = context.getApplicationContext();
+        if (!isEnabled(appCtx) || !hasNotificationPermission(appCtx)) return;
+        ensureChannel(appCtx);
+        try {
+            Intent intent = new Intent(appCtx, NotificationPushService.class);
+            intent.setAction(reconnect ? NotificationPushService.ACTION_RECONNECT : NotificationPushService.ACTION_START);
+            ContextCompat.startForegroundService(appCtx, intent);
+        } catch (Throwable ignored) {
+            // Android 12-15 may restrict background FGS launches; WorkManager & AlarmManager fallback stay active
+        }
+    }
+
+    public static void stopPushService(Context context) {
+        Context appCtx = context.getApplicationContext();
+        try {
+            appCtx.stopService(new Intent(appCtx, NotificationPushService.class));
+        } catch (Throwable ignored) {}
+    }
+
     public static void scheduleBackgroundPolling(Context context) {
+        scheduleBackgroundPolling(context, false);
+    }
+
+    public static void scheduleBackgroundPolling(Context context, boolean reconnectService) {
         Context appCtx = context.getApplicationContext();
         if (!isEnabled(appCtx) || !hasNotificationPermission(appCtx)) return;
         ensureChannel(appCtx);
 
+        // 1. Real-time persistent WebSocket Foreground Service (<1s delivery when app is closed)
+        startPushService(appCtx, reconnectService);
+
+        // 2. Unkillable OS periodic WorkManager safety net (every 15 min)
         try {
             Constraints constraints = new Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -177,17 +352,39 @@ public final class PushNotificationHelper {
             );
         } catch (Throwable ignored) {}
 
+        // 3. AlarmManager watchdog to guarantee polling & service revival
         scheduleNextAlarm(appCtx);
     }
 
+    public static void enqueueImmediateCatchupWork(Context context) {
+        Context appCtx = context.getApplicationContext();
+        if (!isEnabled(appCtx) || !hasNotificationPermission(appCtx)) return;
+        try {
+            Constraints constraints = new Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build();
+            OneTimeWorkRequest req = new OneTimeWorkRequest.Builder(NotificationPollWorker.class)
+                .setConstraints(constraints)
+                .build();
+            WorkManager.getInstance(appCtx).enqueue(req);
+        } catch (Throwable ignored) {}
+    }
+
     public static void scheduleNextAlarm(Context context) {
+        long delay = NotificationPushService.isRunning()
+            ? ALARM_INTERVAL_CONNECTED_MS
+            : ALARM_INTERVAL_FALLBACK_MS;
+        scheduleWatchdogAlarm(context, delay);
+    }
+
+    public static void scheduleWatchdogAlarm(Context context, long delayMs) {
         Context appCtx = context.getApplicationContext();
         if (!isEnabled(appCtx) || !hasNotificationPermission(appCtx)) return;
         try {
             AlarmManager am = (AlarmManager) appCtx.getSystemService(Context.ALARM_SERVICE);
             if (am == null) return;
             PendingIntent pi = buildAlarmPendingIntent(appCtx);
-            long triggerAt = SystemClock.elapsedRealtime() + ALARM_INTERVAL_MS;
+            long triggerAt = SystemClock.elapsedRealtime() + Math.max(3_000L, delayMs);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
             } else {
@@ -198,6 +395,7 @@ public final class PushNotificationHelper {
 
     public static void cancelBackgroundPolling(Context context) {
         Context appCtx = context.getApplicationContext();
+        stopPushService(appCtx);
         try {
             WorkManager.getInstance(appCtx).cancelUniqueWork(WORK_NAME);
         } catch (Throwable ignored) {}
@@ -229,68 +427,91 @@ public final class PushNotificationHelper {
         if (!hasNotificationPermission(appCtx)) return;
         ensureChannel(appCtx);
 
-        String resolvedTitle = (title == null || title.trim().isEmpty())
-            ? BuildConfig.SCHOOL_NAME
-            : title.trim();
-        String resolvedBody = (body == null || body.trim().isEmpty())
-            ? "لديك إشعار جديد من " + BuildConfig.SCHOOL_NAME
-            : body.trim();
-
-        String fullUrl = BuildConfig.SCHOOL_URL;
-        if (targetUrl != null && !targetUrl.trim().isEmpty()) {
-            String trimmed = targetUrl.trim();
-            if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
-                fullUrl = trimmed;
-            } else if (trimmed.startsWith("/")) {
-                fullUrl = "https://" + BuildConfig.SCHOOL_HOST + trimmed;
-            } else {
-                fullUrl = "https://" + BuildConfig.SCHOOL_HOST + "/" + trimmed;
-            }
-        }
-
-        Intent openIntent = new Intent(appCtx, MainActivity.class);
-        openIntent.setAction(Intent.ACTION_VIEW);
-        openIntent.setData(Uri.parse(fullUrl));
-        openIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_NEW_TASK);
-
-        int notifId = (tag != null && !tag.trim().isEmpty())
-            ? (tag.trim().hashCode() & 0x7fffffff)
-            : ((int) (System.currentTimeMillis() & 0x7fffffff));
-
-        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            piFlags |= PendingIntent.FLAG_IMMUTABLE;
-        }
-        PendingIntent contentIntent = PendingIntent.getActivity(appCtx, notifId, openIntent, piFlags);
-
-        int accentColor = Color.parseColor("#10896B");
+        PowerManager.WakeLock wakeLock = null;
         try {
-            accentColor = Color.parseColor(BuildConfig.PRIMARY_HEX);
-        } catch (Throwable ignored) {}
-
-        NotificationCompat.Builder builder = new NotificationCompat.Builder(appCtx, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_notify)
-            .setColor(accentColor)
-            .setContentTitle(resolvedTitle)
-            .setContentText(resolvedBody)
-            .setStyle(new NotificationCompat.BigTextStyle().bigText(resolvedBody))
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setDefaults(NotificationCompat.DEFAULT_ALL)
-            .setAutoCancel(true)
-            .setContentIntent(contentIntent);
-
-        try {
-            Bitmap largeIcon = BitmapFactory.decodeResource(appCtx.getResources(), R.drawable.school_splash_logo);
-            if (largeIcon != null) {
-                builder.setLargeIcon(largeIcon);
+            PowerManager pm = (PowerManager) appCtx.getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "alagha:notify_delivery");
+                wakeLock.setReferenceCounted(false);
+                wakeLock.acquire(3_000L);
             }
         } catch (Throwable ignored) {}
 
         try {
-            NotificationManagerCompat.from(appCtx).notify(notifId, builder.build());
-        } catch (SecurityException ignored) {}
+            String resolvedTitle = (title == null || title.trim().isEmpty())
+                ? BuildConfig.SCHOOL_NAME
+                : title.trim();
+            String resolvedBody = (body == null || body.trim().isEmpty())
+                ? "لديك إشعار جديد من " + BuildConfig.SCHOOL_NAME
+                : body.trim();
+
+            String fullUrl = BuildConfig.SCHOOL_URL;
+            if (targetUrl != null && !targetUrl.trim().isEmpty()) {
+                String trimmed = targetUrl.trim();
+                if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
+                    fullUrl = trimmed;
+                } else if (trimmed.startsWith("/")) {
+                    fullUrl = "https://" + BuildConfig.SCHOOL_HOST + trimmed;
+                } else {
+                    fullUrl = "https://" + BuildConfig.SCHOOL_HOST + "/" + trimmed;
+                }
+            }
+
+            Intent openIntent = new Intent(appCtx, MainActivity.class);
+            openIntent.setAction(Intent.ACTION_VIEW);
+            openIntent.setData(Uri.parse(fullUrl));
+            openIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_NEW_TASK);
+
+            int notifId = (tag != null && !tag.trim().isEmpty())
+                ? (tag.trim().hashCode() & 0x7fffffff)
+                : ((int) (System.currentTimeMillis() & 0x7fffffff));
+            if (notifId == NotificationPushService.SERVICE_NOTIFICATION_ID) {
+                notifId += 1;
+            }
+
+            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                piFlags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            PendingIntent contentIntent = PendingIntent.getActivity(appCtx, notifId, openIntent, piFlags);
+
+            int accentColor = Color.parseColor("#10896B");
+            try {
+                accentColor = Color.parseColor(BuildConfig.PRIMARY_HEX);
+            } catch (Throwable ignored) {}
+
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(appCtx, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_notify)
+                .setColor(accentColor)
+                .setContentTitle(resolvedTitle)
+                .setContentText(resolvedBody)
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(resolvedBody))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setDefaults(NotificationCompat.DEFAULT_ALL)
+                .setWhen(System.currentTimeMillis())
+                .setShowWhen(true)
+                .setAutoCancel(true)
+                .setContentIntent(contentIntent);
+
+            try {
+                Bitmap largeIcon = BitmapFactory.decodeResource(appCtx.getResources(), R.drawable.school_splash_logo);
+                if (largeIcon != null) {
+                    builder.setLargeIcon(largeIcon);
+                }
+            } catch (Throwable ignored) {}
+
+            try {
+                NotificationManagerCompat.from(appCtx).notify(notifId, builder.build());
+            } catch (SecurityException ignored) {}
+        } finally {
+            if (wakeLock != null && wakeLock.isHeld()) {
+                try {
+                    wakeLock.release();
+                } catch (Throwable ignored) {}
+            }
+        }
     }
 
     public static void pollServerOnce(Context context) {
@@ -311,13 +532,13 @@ public final class PushNotificationHelper {
                 URL url = new URL(pollUrl + sep + "after=" + lastId);
                 conn = (HttpURLConnection) url.openConnection();
                 conn.setRequestMethod("GET");
-                conn.setConnectTimeout(10_000);
-                conn.setReadTimeout(12_000);
+                conn.setConnectTimeout(6_000);
+                conn.setReadTimeout(7_000);
                 conn.setUseCaches(false);
                 conn.setRequestProperty("Authorization", "Bearer " + pollToken);
                 conn.setRequestProperty("X-School-Slug", schoolSlug);
                 conn.setRequestProperty("Accept", "application/json");
-                conn.setRequestProperty("User-Agent", "AlaghaNativeApp/2.0 (Android)");
+                conn.setRequestProperty("User-Agent", "AlaghaNativeApp/3.0 (Android)");
 
                 int status = conn.getResponseCode();
                 if (status == 401) {
@@ -342,21 +563,25 @@ public final class PushNotificationHelper {
 
                 long nextLastId = json.optLong("lastId", lastId);
                 JSONArray items = json.optJSONArray("items");
-                if (nextLastId > lastId) {
-                    p.edit().putLong(KEY_LAST_EVENT_ID, nextLastId).apply();
-                }
 
                 if (items != null) {
                     for (int i = 0; i < items.length(); i++) {
                         JSONObject item = items.optJSONObject(i);
                         if (item == null) continue;
                         long itemId = item.optLong("id", 0L);
+                        if (itemId > 0L && itemId <= lastId) continue;
+                        if (itemId > lastId) lastId = itemId;
                         String title = item.optString("title", BuildConfig.SCHOOL_NAME);
                         String body = item.optString("body", "");
                         String targetUrl = item.optString("url", BuildConfig.SCHOOL_URL);
                         String tag = item.optString("tag", "alagha-item-" + itemId);
                         showNotification(appCtx, title, body, targetUrl, tag);
                     }
+                }
+
+                long finalLastId = Math.max(lastId, nextLastId);
+                if (finalLastId > p.getLong(KEY_LAST_EVENT_ID, 0L)) {
+                    p.edit().putLong(KEY_LAST_EVENT_ID, finalLastId).commit();
                 }
             } catch (Throwable ignored) {
                 // ignore transient offline/network error

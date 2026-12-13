@@ -11,10 +11,13 @@ public class BootReceiver extends BroadcastReceiver {
         if (intent == null || intent.getAction() == null) return;
         String action = intent.getAction();
         if (Intent.ACTION_BOOT_COMPLETED.equals(action)
-            || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
+            || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)
+            || "android.intent.action.QUICKBOOT_POWERON".equals(action)
+            || "com.htc.intent.action.QUICKBOOT_POWERON".equals(action)) {
             Context appCtx = context.getApplicationContext();
-            if (PushNotificationHelper.isEnabled(appCtx)) {
-                PushNotificationHelper.scheduleBackgroundPolling(appCtx);
+            if (PushNotificationHelper.isEnabled(appCtx) && PushNotificationHelper.hasNotificationPermission(appCtx)) {
+                PushNotificationHelper.scheduleBackgroundPolling(appCtx, false);
+                PushNotificationHelper.enqueueImmediateCatchupWork(appCtx);
             }
         }
     }

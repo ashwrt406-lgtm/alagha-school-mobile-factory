@@ -16,6 +16,12 @@ public class NotificationPollWorker extends Worker {
     @Override
     public Result doWork() {
         Context appCtx = getApplicationContext();
+        if (!PushNotificationHelper.isEnabled(appCtx) || !PushNotificationHelper.hasNotificationPermission(appCtx)) {
+            return Result.success();
+        }
+        if (!NotificationPushService.isRunning()) {
+            PushNotificationHelper.startPushService(appCtx, false);
+        }
         PushNotificationHelper.pollServerOnce(appCtx);
         PushNotificationHelper.scheduleNextAlarm(appCtx);
         return Result.success();

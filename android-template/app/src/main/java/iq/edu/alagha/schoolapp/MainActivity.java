@@ -119,13 +119,22 @@ public class MainActivity extends AppCompatActivity {
 
     private final ActivityResultLauncher<String> notificationPermissionLauncher =
         registerForActivityResult(new ActivityResultContracts.RequestPermission(), granted -> {
-            if (!hasPendingPushRequest) return;
-            hasPendingPushRequest = false;
             boolean allowed = Boolean.TRUE.equals(granted) && PushNotificationHelper.hasNotificationPermission(this);
+            if (hasPendingPushRequest) {
+                hasPendingPushRequest = false;
+                if (allowed) {
+                    completeNativePushActivation(pendingPollUrl, pendingSchoolSlug, pendingPollToken, pendingLastEventId);
+                } else {
+                    deliverJsPushCallback(false, true);
+                }
+                return;
+            }
+            // Initial onCreate permission grant: wake JS layer so it immediately registers token & starts background push service
             if (allowed) {
-                completeNativePushActivation(pendingPollUrl, pendingSchoolSlug, pendingPollToken, pendingLastEventId);
-            } else {
-                deliverJsPushCallback(false, true);
+                if (PushNotificationHelper.isEnabled(this)) {
+                    PushNotificationHelper.scheduleBackgroundPolling(this, false);
+                }
+                dispatchJsCustomEvent("alagha-native-push-permission-granted");
             }
         });
 
@@ -169,7 +178,7 @@ public class MainActivity extends AppCompatActivity {
         settings.setDisplayZoomControls(false);
         settings.setUseWideViewPort(true);
         settings.setLoadWithOverviewMode(true);
-        settings.setUserAgentString(settings.getUserAgentString() + " AlaghaNativeApp/2.0 (Android)");
+        settings.setUserAgentString(settings.getUserAgentString() + " AlaghaNativeApp/3.0 (Android)");
 
         PushNotificationHelper.ensureChannel(this);
         webView.addJavascriptInterface(new NativePushBridge(), "AlaghaNativePush");
@@ -328,12 +337,15 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (PushNotificationHelper.isEnabled(this)) {
+        if (PushNotificationHelper.isEnabled(this) && PushNotificationHelper.hasNotificationPermission(this)) {
+            // Start/ensure foreground WebSocket push service while Activity is in foreground (Android 15 safe)
+            PushNotificationHelper.startPushService(this, false);
             PUSH_EXECUTOR.execute(() -> {
                 PushNotificationHelper.pollServerOnce(getApplicationContext());
-                PushNotificationHelper.scheduleBackgroundPolling(getApplicationContext());
+                PushNotificationHelper.scheduleBackgroundPolling(getApplicationContext(), false);
             });
         }
+        dispatchJsCustomEvent("alagha-native-push-state-refresh");
     }
 
     @Override
@@ -348,16 +360,40 @@ public class MainActivity extends AppCompatActivity {
         String pollToken,
         long lastEventId
     ) {
-        PushNotificationHelper.saveRegistration(this, pollUrl, schoolSlug, pollToken, lastEventId, true);
-        PushNotificationHelper.scheduleBackgroundPolling(this);
+        boolean tokenChanged = PushNotificationHelper.saveRegistration(this, pollUrl, schoolSlug, pollToken, lastEventId, true);
+        PushNotificationHelper.scheduleBackgroundPolling(this, tokenChanged);
         PushNotificationHelper.showNotification(
             this,
             "تم تفعيل إشعارات " + BuildConfig.SCHOOL_NAME + " ✓",
-            "ستصلك إشعارات الرسائل والتبليغات والواجبات والدرجات تلقائياً حتى عند إغلاق التطبيق.",
+            "ستصلك إشعارات الرسائل والتبليغات والواجبات والدرجات فورياً حتى عند إغلاق التطبيق.",
             BuildConfig.SCHOOL_URL,
             "alagha-push-enabled"
         );
         deliverJsPushCallback(true, false);
+    }
+
+    private void dispatchJsCustomEvent(String eventName) {
+        runOnUiThread(() -> {
+            if (webView == null) return;
+            String js = "window.dispatchEvent(new CustomEvent('" + eventName + "'));";
+            webView.evaluateJavascript(js, null);
+        });
+    }
+
+    @SuppressLint("BatteryLife")
+    private void openBatteryOptimizationSettings() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return;
+        if (PushNotificationHelper.isIgnoringBatteryOptimizations(this)) return;
+        try {
+            Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            intent.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+        } catch (Throwable err) {
+            try {
+                Intent fallback = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+                startActivity(fallback);
+            } catch (Throwable ignored) {}
+        }
     }
 
     private void deliverJsPushCallback(boolean granted, boolean denied) {
@@ -406,6 +442,21 @@ public class MainActivity extends AppCompatActivity {
         }
 
         @JavascriptInterface
+        public boolean isServiceRunning() {
+            return NotificationPushService.isRunning();
+        }
+
+        @JavascriptInterface
+        public boolean isIgnoringBatteryOptimizations() {
+            return PushNotificationHelper.isIgnoringBatteryOptimizations(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public void requestIgnoreBatteryOptimizations() {
+            runOnUiThread(MainActivity.this::openBatteryOptimizationSettings);
+        }
+
+        @JavascriptInterface
         public void requestPermissionAndEnable(
             String pollUrl,
             String schoolSlug,
@@ -443,7 +494,7 @@ public class MainActivity extends AppCompatActivity {
                 if (!PushNotificationHelper.hasNotificationPermission(MainActivity.this)) {
                     return;
                 }
-                PushNotificationHelper.saveRegistration(
+                boolean tokenChanged = PushNotificationHelper.saveRegistration(
                     MainActivity.this,
                     pollUrl,
                     schoolSlug,
@@ -451,7 +502,7 @@ public class MainActivity extends AppCompatActivity {
                     lastEventId,
                     true
                 );
-                PushNotificationHelper.scheduleBackgroundPolling(MainActivity.this);
+                PushNotificationHelper.scheduleBackgroundPolling(MainActivity.this, tokenChanged);
             });
         }
 

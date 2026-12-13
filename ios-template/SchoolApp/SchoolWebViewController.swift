@@ -10,12 +10,91 @@ final class SchoolWebViewController: UIViewController, WKNavigationDelegate, WKU
     private var pollTimer: Timer?
 
     private let prefs = UserDefaults.standard
-    private let kPushEnabled = "alagha_ios_push_enabled"
-    private let kPollUrl = "alagha_ios_push_poll_url"
-    private let kPollToken = "alagha_ios_push_poll_token"
-    private let kSchoolSlug = "alagha_ios_push_slug"
-    private let kLastEventId = "alagha_ios_push_last_id"
-    private let kDeviceId = "alagha_ios_push_device_id"
+    private static let kPushEnabled = "alagha_ios_push_enabled"
+    private static let kPollUrl = "alagha_ios_push_poll_url"
+    private static let kPollToken = "alagha_ios_push_poll_token"
+    private static let kSchoolSlug = "alagha_ios_push_slug"
+    private static let kLastEventId = "alagha_ios_push_last_id"
+    private static let kDeviceId = "alagha_ios_push_device_id"
+
+    static func isBackgroundPushEnabled() -> Bool {
+        let p = UserDefaults.standard
+        return p.bool(forKey: kPushEnabled)
+            && !(p.string(forKey: kPollUrl) ?? "").isEmpty
+            && !(p.string(forKey: kPollToken) ?? "").isEmpty
+    }
+
+    private static func postSystemNotification(title: String, body: String, url: String, tag: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title.isEmpty ? SchoolConfig.schoolName : title
+        content.body = body.isEmpty ? "لديك إشعار جديد من \(SchoolConfig.schoolName)" : body
+        content.sound = .default
+        content.userInfo = ["url": url]
+
+        let identifier = tag.isEmpty ? UUID().uuidString : tag
+        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
+    }
+
+    static func pollBackgroundNotifications(completion: ((Bool) -> Void)? = nil) {
+        let p = UserDefaults.standard
+        guard p.bool(forKey: kPushEnabled),
+              let pollUrlStr = p.string(forKey: kPollUrl), !pollUrlStr.isEmpty,
+              let token = p.string(forKey: kPollToken), !token.isEmpty else {
+            completion?(true)
+            return
+        }
+        let slug = p.string(forKey: kSchoolSlug) ?? SchoolConfig.schoolSlug
+        let lastId = p.integer(forKey: kLastEventId)
+        let sep = pollUrlStr.contains("?") ? "&" : "?"
+        guard let url = URL(string: "\(pollUrlStr)\(sep)after=\(lastId)") else {
+            completion?(false)
+            return
+        }
+
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        req.httpMethod = "GET"
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue(slug, forHTTPHeaderField: "X-School-Slug")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("AlaghaNativeApp/3.0 (iOS)", forHTTPHeaderField: "User-Agent")
+
+        URLSession.shared.dataTask(with: req) { data, response, _ in
+            guard let http = response as? HTTPURLResponse else {
+                completion?(false)
+                return
+            }
+            if http.statusCode == 401 {
+                p.set(false, forKey: kPushEnabled)
+                p.removeObject(forKey: kPollToken)
+                completion?(true)
+                return
+            }
+            guard http.statusCode >= 200 && http.statusCode < 300, let data = data else {
+                completion?(false)
+                return
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (json["ok"] as? Bool) == true else {
+                completion?(false)
+                return
+            }
+
+            if let nextLastId = json["lastId"] as? Int, nextLastId > lastId {
+                p.set(nextLastId, forKey: kLastEventId)
+            }
+            if let items = json["items"] as? [[String: Any]] {
+                for item in items {
+                    let title = (item["title"] as? String) ?? SchoolConfig.schoolName
+                    let body = (item["body"] as? String) ?? ""
+                    let targetUrl = (item["url"] as? String) ?? SchoolConfig.schoolURL
+                    let tag = (item["tag"] as? String) ?? "alagha-item-\(item["id"] ?? 0)"
+                    postSystemNotification(title: title, body: body, url: targetUrl, tag: tag)
+                }
+            }
+            completion?(true)
+        }.resume()
+    }
 
     private lazy var primaryColor = UIColor(hex: SchoolConfig.primaryHex, fallback: UIColor(red: 0.06, green: 0.54, blue: 0.42, alpha: 1))
     private lazy var softTintColor = UIColor(hex: SchoolConfig.softTintHex, fallback: UIColor(red: 0.92, green: 0.97, blue: 0.95, alpha: 1))
@@ -54,11 +133,11 @@ final class SchoolWebViewController: UIViewController, WKNavigationDelegate, WKU
     }
 
     private func getOrCreateDeviceId() -> String {
-        if let existing = prefs.string(forKey: kDeviceId), existing.count >= 8 {
+        if let existing = prefs.string(forKey: Self.kDeviceId), existing.count >= 8 {
             return existing
         }
         let created = UUID().uuidString
-        prefs.set(created, forKey: kDeviceId)
+        prefs.set(created, forKey: Self.kDeviceId)
         return created
     }
 
@@ -67,10 +146,10 @@ final class SchoolWebViewController: UIViewController, WKNavigationDelegate, WKU
         config.websiteDataStore = .default()
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
-        config.applicationNameForUserAgent = "AlaghaNativeApp/2.0 (iOS)"
+        config.applicationNameForUserAgent = "AlaghaNativeApp/3.0 (iOS)"
 
         let deviceId = getOrCreateDeviceId()
-        let isReg = prefs.bool(forKey: kPushEnabled)
+        let isReg = prefs.bool(forKey: Self.kPushEnabled)
         let initJs = """
         window.__alaghaIosPushState = {
           platform: 'ios',
@@ -107,7 +186,7 @@ final class SchoolWebViewController: UIViewController, WKNavigationDelegate, WKU
             let granted = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
             DispatchQueue.main.async {
                 self.syncJsPushState(hasPermission: granted)
-                if granted && self.prefs.bool(forKey: self.kPushEnabled) {
+                if granted && self.prefs.bool(forKey: Self.kPushEnabled) {
                     self.startPollTimer()
                 }
             }
@@ -115,7 +194,7 @@ final class SchoolWebViewController: UIViewController, WKNavigationDelegate, WKU
     }
 
     private func syncJsPushState(hasPermission: Bool) {
-        let isReg = prefs.bool(forKey: kPushEnabled)
+        let isReg = prefs.bool(forKey: Self.kPushEnabled)
         let js = """
         if (window.__alaghaIosPushState) {
           window.__alaghaIosPushState.hasPermission = \(hasPermission ? "true" : "false");
@@ -146,71 +225,31 @@ final class SchoolWebViewController: UIViewController, WKNavigationDelegate, WKU
     }
 
     private func saveRegistration(pollUrl: String, schoolSlug: String, pollToken: String, lastEventId: Int) {
-        let prevToken = prefs.string(forKey: kPollToken) ?? ""
-        let prevLastId = prefs.integer(forKey: kLastEventId)
+        let prevToken = prefs.string(forKey: Self.kPollToken) ?? ""
+        let prevLastId = prefs.integer(forKey: Self.kLastEventId)
         let nextLastId = (pollToken == prevToken) ? max(prevLastId, lastEventId) : max(0, lastEventId)
-        prefs.set(true, forKey: kPushEnabled)
-        prefs.set(pollUrl, forKey: kPollUrl)
-        prefs.set(schoolSlug, forKey: kSchoolSlug)
-        prefs.set(pollToken, forKey: kPollToken)
-        prefs.set(nextLastId, forKey: kLastEventId)
+        prefs.set(true, forKey: Self.kPushEnabled)
+        prefs.set(pollUrl, forKey: Self.kPollUrl)
+        prefs.set(schoolSlug, forKey: Self.kSchoolSlug)
+        prefs.set(pollToken, forKey: Self.kPollToken)
+        prefs.set(nextLastId, forKey: Self.kLastEventId)
         startPollTimer()
+        if let delegate = UIApplication.shared.delegate as? AppDelegate {
+            delegate.scheduleAppRefresh()
+        }
     }
 
     private func postLocalNotification(title: String, body: String, url: String, tag: String) {
-        let content = UNMutableNotificationContent()
-        content.title = title.isEmpty ? SchoolConfig.schoolName : title
-        content.body = body.isEmpty ? "لديك إشعار جديد من \(SchoolConfig.schoolName)" : body
-        content.sound = .default
-        content.userInfo = ["url": url]
-
-        let identifier = tag.isEmpty ? UUID().uuidString : tag
-        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
+        Self.postSystemNotification(title: title, body: body, url: url, tag: tag)
     }
 
     private func pollServerOnce() {
-        guard prefs.bool(forKey: kPushEnabled),
-              let pollUrlStr = prefs.string(forKey: kPollUrl), !pollUrlStr.isEmpty,
-              let token = prefs.string(forKey: kPollToken), !token.isEmpty else {
-            return
-        }
-        let slug = prefs.string(forKey: kSchoolSlug) ?? SchoolConfig.schoolSlug
-        let lastId = prefs.integer(forKey: kLastEventId)
-        let sep = pollUrlStr.contains("?") ? "&" : "?"
-        guard let url = URL(string: "\(pollUrlStr)\(sep)after=\(lastId)") else { return }
-
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
-        req.httpMethod = "GET"
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        req.setValue(slug, forHTTPHeaderField: "X-School-Slug")
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-
-        URLSession.shared.dataTask(with: req) { [weak self] data, response, _ in
-            guard let self = self, let http = response as? HTTPURLResponse else { return }
-            if http.statusCode == 401 {
-                self.prefs.set(false, forKey: self.kPushEnabled)
-                self.prefs.removeObject(forKey: self.kPollToken)
+        Self.pollBackgroundNotifications { [weak self] _ in
+            guard let self = self else { return }
+            if !Self.isBackgroundPushEnabled() {
                 DispatchQueue.main.async { self.stopPollTimer() }
-                return
             }
-            guard http.statusCode >= 200 && http.statusCode < 300, let data = data else { return }
-            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  (json["ok"] as? Bool) == true else { return }
-
-            if let nextLastId = json["lastId"] as? Int, nextLastId > lastId {
-                self.prefs.set(nextLastId, forKey: self.kLastEventId)
-            }
-            if let items = json["items"] as? [[String: Any]] {
-                for item in items {
-                    let title = (item["title"] as? String) ?? SchoolConfig.schoolName
-                    let body = (item["body"] as? String) ?? ""
-                    let targetUrl = (item["url"] as? String) ?? SchoolConfig.schoolURL
-                    let tag = (item["tag"] as? String) ?? "alagha-item-\(item["id"] ?? 0)"
-                    self.postLocalNotification(title: title, body: body, url: targetUrl, tag: tag)
-                }
-            }
-        }.resume()
+        }
     }
 
     func navigateToPathOrURL(_ rawTarget: String) {
@@ -276,8 +315,8 @@ final class SchoolWebViewController: UIViewController, WKNavigationDelegate, WKU
             }
 
         case "disablePush":
-            prefs.set(false, forKey: kPushEnabled)
-            prefs.removeObject(forKey: kPollToken)
+            prefs.set(false, forKey: Self.kPushEnabled)
+            prefs.removeObject(forKey: Self.kPollToken)
             stopPollTimer()
             webView?.evaluateJavaScript("if (window.__alaghaIosPushState) { window.__alaghaIosPushState.isRegistered = false; }", completionHandler: nil)
 
