@@ -40,11 +40,15 @@ import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+
+import com.google.firebase.FirebaseApp;
+import com.google.firebase.messaging.FirebaseMessaging;
 
 public final class PushNotificationHelper {
 
@@ -56,6 +60,12 @@ public final class PushNotificationHelper {
     private static final String KEY_ACCOUNT_IDENTITY = "account_identity";
     private static final String KEY_LAST_EVENT_ID = "last_event_id";
     private static final String KEY_DEVICE_ID = "device_id";
+    private static final String KEY_FCM_TOKEN = "fcm_token";
+    private static final String KEY_FCM_SERVER_ACTIVE = "fcm_server_active";
+
+    public interface FcmTokenCallback {
+        void onResult(String token);
+    }
 
     public static final String CHANNEL_ID = "alagha_school_alerts_v1";
     public static final String SERVICE_CHANNEL_ID = "alagha_push_service_status_v2";
@@ -114,6 +124,157 @@ public final class PushNotificationHelper {
 
     public static long getLastEventId(Context context) {
         return prefs(context).getLong(KEY_LAST_EVENT_ID, 0L);
+    }
+
+    public static boolean isFirebaseConfigured(Context context) {
+        try {
+            Context appCtx = context.getApplicationContext();
+            if (!FirebaseApp.getApps(appCtx).isEmpty()) {
+                return true;
+            }
+            return FirebaseApp.initializeApp(appCtx) != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public static String getFcmToken(Context context) {
+        String val = prefs(context).getString(KEY_FCM_TOKEN, "");
+        return val != null ? val.trim() : "";
+    }
+
+    public static void saveFcmToken(Context context, String token) {
+        String clean = token != null ? token.trim() : "";
+        if (clean.length() < 20) return;
+        prefs(context).edit().putString(KEY_FCM_TOKEN, clean).commit();
+    }
+
+    public static boolean isFcmServerActive(Context context) {
+        return prefs(context).getBoolean(KEY_FCM_SERVER_ACTIVE, false);
+    }
+
+    public static void setFcmServerActive(Context context, boolean active) {
+        Context appCtx = context.getApplicationContext();
+        prefs(appCtx).edit().putBoolean(KEY_FCM_SERVER_ACTIVE, active).commit();
+        if (active && isFcmModeActive(appCtx)) {
+            stopPushService(appCtx);
+            cancelWatchdogAlarm(appCtx);
+        }
+    }
+
+    public static boolean isFcmModeActive(Context context) {
+        Context appCtx = context.getApplicationContext();
+        return isFirebaseConfigured(appCtx)
+            && !getFcmToken(appCtx).isEmpty()
+            && isFcmServerActive(appCtx);
+    }
+
+    public static void fetchFcmTokenAsync(Context context, FcmTokenCallback callback) {
+        Context appCtx = context.getApplicationContext();
+        if (!isFirebaseConfigured(appCtx)) {
+            if (callback != null) callback.onResult("");
+            return;
+        }
+        try {
+            FirebaseMessaging.getInstance().getToken().addOnCompleteListener(task -> {
+                String token = "";
+                if (task.isSuccessful() && task.getResult() != null) {
+                    token = task.getResult().trim();
+                    if (token.length() >= 20) {
+                        saveFcmToken(appCtx, token);
+                    }
+                }
+                if (callback != null) {
+                    callback.onResult(token);
+                }
+            });
+        } catch (Throwable ignored) {
+            if (callback != null) callback.onResult(getFcmToken(appCtx));
+        }
+    }
+
+    public static String buildTokenRefreshUrl(Context context) {
+        String pollUrl = getPollUrl(context);
+        if (pollUrl == null || pollUrl.trim().isEmpty()) return "";
+        String clean = pollUrl.trim();
+        int qIdx = clean.indexOf('?');
+        if (qIdx >= 0) {
+            clean = clean.substring(0, qIdx);
+        }
+        if (clean.endsWith("/api/push/native/poll")) {
+            return clean.substring(0, clean.length() - "/api/push/native/poll".length()) + "/api/push/native/token";
+        }
+        try {
+            URL parsed = new URL(clean);
+            int port = parsed.getPort();
+            String hostPort = port > 0 ? (parsed.getHost() + ":" + port) : parsed.getHost();
+            return parsed.getProtocol() + "://" + hostPort + "/api/push/native/token";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    public static boolean syncFcmTokenToServer(Context context, String rawToken) {
+        Context appCtx = context.getApplicationContext();
+        String token = (rawToken != null && !rawToken.trim().isEmpty()) ? rawToken.trim() : getFcmToken(appCtx);
+        if (token.length() < 20 || !isEnabled(appCtx)) return false;
+
+        String endpoint = buildTokenRefreshUrl(appCtx);
+        String pollToken = getPollToken(appCtx);
+        String slug = getSchoolSlug(appCtx);
+        if (endpoint.isEmpty() || pollToken.isEmpty()) return false;
+
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(endpoint);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(7_000);
+            conn.setReadTimeout(8_000);
+            conn.setDoOutput(true);
+            conn.setUseCaches(false);
+            conn.setRequestProperty("Authorization", "Bearer " + pollToken);
+            conn.setRequestProperty("X-School-Slug", slug);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("User-Agent", "AlaghaNativeApp/4.0 (Android)");
+
+            JSONObject body = new JSONObject();
+            body.put("fcm_token", token);
+            body.put("platform", "android");
+            body.put("app_version", "4.0");
+            byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+
+            OutputStream os = conn.getOutputStream();
+            os.write(bytes);
+            os.flush();
+            os.close();
+
+            int status = conn.getResponseCode();
+            if (status >= 200 && status < 300) {
+                InputStream is = conn.getInputStream();
+                BufferedReader reader = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8));
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    sb.append(line);
+                }
+                reader.close();
+                JSONObject resJson = new JSONObject(sb.toString());
+                boolean serverActive = resJson.optBoolean("fcmEnabledOnServer", false);
+                if (serverActive) {
+                    setFcmServerActive(appCtx, true);
+                }
+                return resJson.optBoolean("ok", true);
+            }
+            return false;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
     }
 
     public static String buildWebSocketUrl(Context context) {
@@ -180,6 +341,10 @@ public final class PushNotificationHelper {
         Context appCtx = context.getApplicationContext();
         try {
             JSONObject obj = new JSONObject();
+            boolean fcmAvail = isFirebaseConfigured(appCtx);
+            boolean hasFcmToken = !getFcmToken(appCtx).isEmpty();
+            boolean fcmSrvActive = isFcmServerActive(appCtx);
+            boolean fcmActive = fcmAvail && hasFcmToken && fcmSrvActive;
             obj.put("platform", "android");
             obj.put("hasPermission", hasNotificationPermission(appCtx));
             obj.put("isRegistered", isEnabled(appCtx));
@@ -187,6 +352,12 @@ public final class PushNotificationHelper {
             obj.put("isSocketConnected", NotificationPushService.isSocketConnected());
             obj.put("isIgnoringBatteryOptimizations", isIgnoringBatteryOptimizations(appCtx));
             obj.put("canScheduleExactAlarms", canScheduleExactAlarms(appCtx));
+            obj.put("fcmAvailable", fcmAvail);
+            obj.put("hasFcmToken", hasFcmToken);
+            obj.put("fcmServerActive", fcmSrvActive);
+            obj.put("fcmActive", fcmActive);
+            obj.put("deliveryMode", fcmActive ? "fcm" : "websocket_service");
+            obj.put("appVersion", "4.0");
             obj.put("lastEventId", getLastEventId(appCtx));
             obj.put("manufacturer", Build.MANUFACTURER != null ? Build.MANUFACTURER : "");
             obj.put("lastError", getLastError());
@@ -431,6 +602,7 @@ public final class PushNotificationHelper {
         synchronized (POLL_LOCK) {
             prefs(context).edit()
                 .putBoolean(KEY_ENABLED, false)
+                .putBoolean(KEY_FCM_SERVER_ACTIVE, false)
                 .remove(KEY_POLL_TOKEN)
                 .remove(KEY_ACCOUNT_IDENTITY)
                 .commit();
@@ -470,7 +642,34 @@ public final class PushNotificationHelper {
         if (!isEnabled(appCtx) || !hasNotificationPermission(appCtx)) return;
         ensureChannel(appCtx);
 
-        // 1. Real-time persistent WebSocket Foreground Service (<1s delivery when app is closed)
+        // When Firebase Cloud Messaging (FCM) is active on both device & server,
+        // Google Play Services delivers high-priority closed-app push natively with
+        // zero battery drain and zero persistent foreground service notification!
+        if (isFcmModeActive(appCtx)) {
+            stopPushService(appCtx);
+            cancelWatchdogAlarm(appCtx);
+            try {
+                Constraints constraints = new Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .build();
+                PeriodicWorkRequest workReq = new PeriodicWorkRequest.Builder(
+                    NotificationPollWorker.class,
+                    60,
+                    TimeUnit.MINUTES
+                )
+                    .setConstraints(constraints)
+                    .build();
+                WorkManager.getInstance(appCtx).enqueueUniquePeriodicWork(
+                    WORK_NAME,
+                    ExistingPeriodicWorkPolicy.UPDATE,
+                    workReq
+                );
+            } catch (Throwable ignored) {}
+            return;
+        }
+
+        // Fallback mode (non-GMS Huawei devices or before Firebase is configured):
+        // 1. Real-time persistent WebSocket Foreground Service
         startPushService(appCtx, reconnectService);
 
         // 2. Unkillable OS periodic WorkManager safety net (every 15 min)
@@ -540,18 +739,23 @@ public final class PushNotificationHelper {
         } catch (Throwable ignored) {}
     }
 
-    public static void cancelBackgroundPolling(Context context) {
+    public static void cancelWatchdogAlarm(Context context) {
         Context appCtx = context.getApplicationContext();
-        stopPushService(appCtx);
-        try {
-            WorkManager.getInstance(appCtx).cancelUniqueWork(WORK_NAME);
-        } catch (Throwable ignored) {}
         try {
             AlarmManager am = (AlarmManager) appCtx.getSystemService(Context.ALARM_SERVICE);
             if (am != null) {
                 am.cancel(buildAlarmPendingIntent(appCtx));
             }
         } catch (Throwable ignored) {}
+    }
+
+    public static void cancelBackgroundPolling(Context context) {
+        Context appCtx = context.getApplicationContext();
+        stopPushService(appCtx);
+        try {
+            WorkManager.getInstance(appCtx).cancelUniqueWork(WORK_NAME);
+        } catch (Throwable ignored) {}
+        cancelWatchdogAlarm(appCtx);
     }
 
     private static PendingIntent buildAlarmPendingIntent(Context appCtx) {

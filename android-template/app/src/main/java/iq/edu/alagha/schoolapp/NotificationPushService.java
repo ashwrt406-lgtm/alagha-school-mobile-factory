@@ -125,7 +125,8 @@ public class NotificationPushService extends Service {
         String action = intent != null ? intent.getAction() : ACTION_START;
         if (ACTION_STOP.equals(action)
             || !PushNotificationHelper.isEnabled(this)
-            || !PushNotificationHelper.hasNotificationPermission(this)) {
+            || !PushNotificationHelper.hasNotificationPermission(this)
+            || PushNotificationHelper.isFcmModeActive(this)) {
             serviceRunning = false;
             socketConnectedStatic = false;
             closeSocketQuietly("Stopped");
@@ -146,6 +147,7 @@ public class NotificationPushService extends Service {
             forceReconnect = true;
         } else if (!currentToken.equals(activeToken)) {
             activeToken = currentToken;
+            forceReconnect = true;
         }
 
         final boolean shouldReconnect = forceReconnect;
@@ -437,7 +439,9 @@ public class NotificationPushService extends Service {
     public void onTaskRemoved(Intent rootIntent) {
         super.onTaskRemoved(rootIntent);
         Context appCtx = getApplicationContext();
-        if (PushNotificationHelper.isEnabled(appCtx) && PushNotificationHelper.hasNotificationPermission(appCtx)) {
+        if (!PushNotificationHelper.isFcmModeActive(appCtx)
+            && PushNotificationHelper.isEnabled(appCtx)
+            && PushNotificationHelper.hasNotificationPermission(appCtx)) {
             // Ensure watchdog fires immediately if OEM kills task on swipe-away from Recents
             PushNotificationHelper.scheduleWatchdogAlarm(appCtx, 2_000L);
             PushNotificationHelper.enqueueImmediateCatchupWork(appCtx);
@@ -480,7 +484,9 @@ public class NotificationPushService extends Service {
         }
 
         Context appCtx = getApplicationContext();
-        if (PushNotificationHelper.isEnabled(appCtx) && PushNotificationHelper.hasNotificationPermission(appCtx)) {
+        if (!PushNotificationHelper.isFcmModeActive(appCtx)
+            && PushNotificationHelper.isEnabled(appCtx)
+            && PushNotificationHelper.hasNotificationPermission(appCtx)) {
             PushNotificationHelper.scheduleWatchdogAlarm(appCtx, 5_000L);
             PushNotificationHelper.enqueueImmediateCatchupWork(appCtx);
         }

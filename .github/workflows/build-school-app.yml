@@ -88,6 +88,8 @@ jobs:
       ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
       ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
       ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+      GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
     steps:
       - name: Checkout Factory
         uses: actions/checkout@v4
@@ -113,6 +115,9 @@ jobs:
 
       - name: Configure School Android App
         run: node scripts/configure-school.mjs --platform android
+
+      - name: Fetch Firebase Cloud Messaging Config (google-services.json)
+        run: node scripts/setup-firebase-android.mjs
 
       - name: Decode Release Keystore
         if: ${{ env.ANDROID_KEYSTORE_BASE64 != '' }}

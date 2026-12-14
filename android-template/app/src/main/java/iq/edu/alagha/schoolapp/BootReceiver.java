@@ -17,7 +17,9 @@ public class BootReceiver extends BroadcastReceiver {
             Context appCtx = context.getApplicationContext();
             if (PushNotificationHelper.isEnabled(appCtx) && PushNotificationHelper.hasNotificationPermission(appCtx)) {
                 PushNotificationHelper.scheduleBackgroundPolling(appCtx, false);
-                PushNotificationHelper.enqueueImmediateCatchupWork(appCtx);
+                if (!PushNotificationHelper.isFcmModeActive(appCtx)) {
+                    PushNotificationHelper.enqueueImmediateCatchupWork(appCtx);
+                }
             }
         }
     }

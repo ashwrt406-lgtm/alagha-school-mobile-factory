@@ -18,6 +18,10 @@ public class NotificationAlarmReceiver extends BroadcastReceiver {
         if (!PushNotificationHelper.isEnabled(appCtx) || !PushNotificationHelper.hasNotificationPermission(appCtx)) {
             return;
         }
+        if (PushNotificationHelper.isFcmModeActive(appCtx)) {
+            PushNotificationHelper.cancelWatchdogAlarm(appCtx);
+            return;
+        }
         final PendingResult pendingResult = goAsync();
         EXECUTOR.execute(() -> {
             PowerManager.WakeLock wakeLock = null;

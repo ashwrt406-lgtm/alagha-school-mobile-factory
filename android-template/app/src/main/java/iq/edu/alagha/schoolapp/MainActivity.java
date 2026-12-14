@@ -53,6 +53,7 @@ import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -61,6 +62,15 @@ import java.util.concurrent.Executors;
 public class MainActivity extends AppCompatActivity {
 
     private static final ExecutorService PUSH_EXECUTOR = Executors.newSingleThreadExecutor();
+    private static volatile WeakReference<MainActivity> activeInstanceRef = null;
+
+    public static void notifyFcmTokenUpdated() {
+        WeakReference<MainActivity> ref = activeInstanceRef;
+        MainActivity act = ref != null ? ref.get() : null;
+        if (act != null && !act.isFinishing() && !act.isDestroyed()) {
+            act.dispatchJsCustomEvent("alagha-native-push-state-refresh");
+        }
+    }
 
     private WebView webView;
     private LinearLayout splashOverlay;
@@ -142,6 +152,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        activeInstanceRef = new WeakReference<>(this);
 
         primaryColor = safeParseColor(BuildConfig.PRIMARY_HEX, Color.parseColor("#10896B"));
         softTintColor = safeParseColor(BuildConfig.SOFT_TINT_HEX, Color.parseColor("#EAF7F2"));
@@ -178,9 +189,17 @@ public class MainActivity extends AppCompatActivity {
         settings.setDisplayZoomControls(false);
         settings.setUseWideViewPort(true);
         settings.setLoadWithOverviewMode(true);
-        settings.setUserAgentString(settings.getUserAgentString() + " AlaghaNativeApp/3.1 (Android)");
+        settings.setUserAgentString(settings.getUserAgentString() + " AlaghaNativeApp/4.0 (Android)");
 
         PushNotificationHelper.ensureChannel(this);
+        PushNotificationHelper.fetchFcmTokenAsync(this, token -> {
+            if (token != null && !token.isEmpty()) {
+                if (PushNotificationHelper.isEnabled(getApplicationContext())) {
+                    PUSH_EXECUTOR.execute(() -> PushNotificationHelper.syncFcmTokenToServer(getApplicationContext(), token));
+                }
+                dispatchJsCustomEvent("alagha-native-push-state-refresh");
+            }
+        });
         webView.addJavascriptInterface(new NativePushBridge(), "AlaghaNativePush");
 
         CookieManager cookieManager = CookieManager.getInstance();
@@ -337,17 +356,28 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        activeInstanceRef = new WeakReference<>(this);
         if (PushNotificationHelper.isEnabled(this) && PushNotificationHelper.hasNotificationPermission(this)) {
-            // Start/ensure foreground WebSocket push service while Activity is in foreground (Android 15 safe)
-            if (!NotificationPushService.isRunning()) {
-                PushNotificationHelper.startPushService(this, false);
+            if (PushNotificationHelper.isFcmModeActive(this)) {
+                PushNotificationHelper.stopPushService(this);
+                PushNotificationHelper.cancelWatchdogAlarm(this);
+                PushNotificationHelper.fetchFcmTokenAsync(this, token -> {
+                    if (token != null && !token.isEmpty()) {
+                        PUSH_EXECUTOR.execute(() -> PushNotificationHelper.syncFcmTokenToServer(getApplicationContext(), token));
+                    }
+                });
             } else {
-                NotificationPushService.triggerKeepaliveFromAlarm(this);
+                // Fallback mode: start/ensure foreground WebSocket push service while Activity is in foreground
+                if (!NotificationPushService.isRunning()) {
+                    PushNotificationHelper.startPushService(this, false);
+                } else {
+                    NotificationPushService.triggerKeepaliveFromAlarm(this);
+                }
+                PUSH_EXECUTOR.execute(() -> {
+                    PushNotificationHelper.pollServerOnce(getApplicationContext());
+                    PushNotificationHelper.scheduleNextAlarm(getApplicationContext());
+                });
             }
-            PUSH_EXECUTOR.execute(() -> {
-                PushNotificationHelper.pollServerOnce(getApplicationContext());
-                PushNotificationHelper.scheduleNextAlarm(getApplicationContext());
-            });
         }
         dispatchJsCustomEvent("alagha-native-push-state-refresh");
     }
@@ -442,6 +472,34 @@ public class MainActivity extends AppCompatActivity {
         @JavascriptInterface
         public String getDeviceId() {
             return PushNotificationHelper.getOrCreateDeviceId(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public String getFcmToken() {
+            return PushNotificationHelper.getFcmToken(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public boolean isFcmReady() {
+            return PushNotificationHelper.isFirebaseConfigured(MainActivity.this)
+                && !PushNotificationHelper.getFcmToken(MainActivity.this).isEmpty();
+        }
+
+        @JavascriptInterface
+        public boolean isFcmActive() {
+            return PushNotificationHelper.isFcmModeActive(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public void setFcmServerActive(boolean active) {
+            PUSH_EXECUTOR.execute(() -> {
+                PushNotificationHelper.setFcmServerActive(MainActivity.this, active);
+                if (PushNotificationHelper.isEnabled(MainActivity.this)
+                    && PushNotificationHelper.hasNotificationPermission(MainActivity.this)) {
+                    PushNotificationHelper.scheduleBackgroundPolling(MainActivity.this, false);
+                }
+                dispatchJsCustomEvent("alagha-native-push-state-refresh");
+            });
         }
 
         @JavascriptInterface
@@ -567,11 +625,28 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private String resolveStartUrl(Intent intent) {
-        if (intent != null && intent.getData() != null) {
-            Uri data = intent.getData();
-            if ("https".equalsIgnoreCase(data.getScheme())
-                && BuildConfig.SCHOOL_HOST.equalsIgnoreCase(data.getHost())) {
-                return data.toString();
+        if (intent != null) {
+            if (intent.getData() != null) {
+                Uri data = intent.getData();
+                if ("https".equalsIgnoreCase(data.getScheme())
+                    && BuildConfig.SCHOOL_HOST.equalsIgnoreCase(data.getHost())) {
+                    return data.toString();
+                }
+            }
+            // Handle FCM system-tray notification tap extras (`data.url`) when opening from closed state
+            String extraUrl = intent.getStringExtra("url");
+            if (extraUrl != null && !extraUrl.trim().isEmpty()) {
+                String trimmed = extraUrl.trim();
+                if (trimmed.startsWith("/")) {
+                    return "https://" + BuildConfig.SCHOOL_HOST + trimmed;
+                }
+                try {
+                    Uri parsed = Uri.parse(trimmed);
+                    if ("https".equalsIgnoreCase(parsed.getScheme())
+                        && BuildConfig.SCHOOL_HOST.equalsIgnoreCase(parsed.getHost())) {
+                        return trimmed;
+                    }
+                } catch (Throwable ignored) {}
             }
         }
         return BuildConfig.SCHOOL_URL;

@@ -4,6 +4,7 @@
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
 }
+-keep class com.google.firebase.messaging.** { *; }
 -dontwarn android.webkit.**
 -dontwarn okhttp3.**
 -dontwarn okio.**

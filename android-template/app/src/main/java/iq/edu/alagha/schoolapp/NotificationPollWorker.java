@@ -39,6 +39,11 @@ public class NotificationPollWorker extends Worker {
         if (!PushNotificationHelper.isEnabled(appCtx) || !PushNotificationHelper.hasNotificationPermission(appCtx)) {
             return Result.success();
         }
+        if (PushNotificationHelper.isFcmModeActive(appCtx)) {
+            // FCM delivers pushes at the OS level; just keep token synced without starting a foreground service
+            PushNotificationHelper.syncFcmTokenToServer(appCtx, PushNotificationHelper.getFcmToken(appCtx));
+            return Result.success();
+        }
         PowerManager.WakeLock wakeLock = null;
         try {
             PowerManager pm = (PowerManager) appCtx.getSystemService(Context.POWER_SERVICE);
