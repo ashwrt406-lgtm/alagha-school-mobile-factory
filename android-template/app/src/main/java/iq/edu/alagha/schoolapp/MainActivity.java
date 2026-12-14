@@ -178,7 +178,7 @@ public class MainActivity extends AppCompatActivity {
         settings.setDisplayZoomControls(false);
         settings.setUseWideViewPort(true);
         settings.setLoadWithOverviewMode(true);
-        settings.setUserAgentString(settings.getUserAgentString() + " AlaghaNativeApp/3.0 (Android)");
+        settings.setUserAgentString(settings.getUserAgentString() + " AlaghaNativeApp/3.1 (Android)");
 
         PushNotificationHelper.ensureChannel(this);
         webView.addJavascriptInterface(new NativePushBridge(), "AlaghaNativePush");
@@ -315,7 +315,7 @@ public class MainActivity extends AppCompatActivity {
                 if (webView != null && webView.canGoBack()) {
                     webView.goBack();
                 } else {
-                    finish();
+                    moveTaskToBack(true);
                 }
             }
         });
@@ -339,10 +339,14 @@ public class MainActivity extends AppCompatActivity {
         super.onResume();
         if (PushNotificationHelper.isEnabled(this) && PushNotificationHelper.hasNotificationPermission(this)) {
             // Start/ensure foreground WebSocket push service while Activity is in foreground (Android 15 safe)
-            PushNotificationHelper.startPushService(this, false);
+            if (!NotificationPushService.isRunning()) {
+                PushNotificationHelper.startPushService(this, false);
+            } else {
+                NotificationPushService.triggerKeepaliveFromAlarm(this);
+            }
             PUSH_EXECUTOR.execute(() -> {
                 PushNotificationHelper.pollServerOnce(getApplicationContext());
-                PushNotificationHelper.scheduleBackgroundPolling(getApplicationContext(), false);
+                PushNotificationHelper.scheduleNextAlarm(getApplicationContext());
             });
         }
         dispatchJsCustomEvent("alagha-native-push-state-refresh");
@@ -405,6 +409,15 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
+    private void openExactAlarmSettings() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return;
+        try {
+            Intent intent = new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM);
+            intent.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+        } catch (Throwable ignored) {}
+    }
+
     private void openAppNotificationSettings() {
         try {
             Intent intent = new Intent();
@@ -447,13 +460,38 @@ public class MainActivity extends AppCompatActivity {
         }
 
         @JavascriptInterface
+        public boolean isSocketConnected() {
+            return NotificationPushService.isSocketConnected();
+        }
+
+        @JavascriptInterface
         public boolean isIgnoringBatteryOptimizations() {
             return PushNotificationHelper.isIgnoringBatteryOptimizations(MainActivity.this);
         }
 
         @JavascriptInterface
+        public boolean canScheduleExactAlarms() {
+            return PushNotificationHelper.canScheduleExactAlarms(MainActivity.this);
+        }
+
+        @JavascriptInterface
         public void requestIgnoreBatteryOptimizations() {
             runOnUiThread(MainActivity.this::openBatteryOptimizationSettings);
+        }
+
+        @JavascriptInterface
+        public void requestExactAlarmPermission() {
+            runOnUiThread(MainActivity.this::openExactAlarmSettings);
+        }
+
+        @JavascriptInterface
+        public void openOemBackgroundSettings() {
+            runOnUiThread(() -> PushNotificationHelper.openOemBackgroundSettings(MainActivity.this));
+        }
+
+        @JavascriptInterface
+        public String getPushDiagnostics() {
+            return PushNotificationHelper.getDiagnosticsJson(MainActivity.this);
         }
 
         @JavascriptInterface

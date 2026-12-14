@@ -30,8 +30,12 @@ public class NotificationAlarmReceiver extends BroadcastReceiver {
                 }
                 if (!NotificationPushService.isRunning()) {
                     PushNotificationHelper.startPushService(appCtx, false);
+                } else {
+                    NotificationPushService.triggerKeepaliveFromAlarm(appCtx);
                 }
-                PushNotificationHelper.pollServerOnce(appCtx);
+                if (!NotificationPushService.isSocketConnected()) {
+                    PushNotificationHelper.pollServerOnce(appCtx);
+                }
             } catch (Throwable ignored) {
                 // keep alarm chain resilient
             } finally {

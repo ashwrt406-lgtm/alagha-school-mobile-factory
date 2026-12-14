@@ -6,6 +6,7 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -19,6 +20,8 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.provider.Settings;
+import android.util.Base64;
 
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
@@ -27,6 +30,7 @@ import androidx.work.Constraints;
 import androidx.work.ExistingPeriodicWorkPolicy;
 import androidx.work.NetworkType;
 import androidx.work.OneTimeWorkRequest;
+import androidx.work.OutOfQuotaPolicy;
 import androidx.work.PeriodicWorkRequest;
 import androidx.work.WorkManager;
 
@@ -49,18 +53,28 @@ public final class PushNotificationHelper {
     private static final String KEY_POLL_URL = "poll_url";
     private static final String KEY_SCHOOL_SLUG = "school_slug";
     private static final String KEY_POLL_TOKEN = "poll_token";
+    private static final String KEY_ACCOUNT_IDENTITY = "account_identity";
     private static final String KEY_LAST_EVENT_ID = "last_event_id";
     private static final String KEY_DEVICE_ID = "device_id";
 
     public static final String CHANNEL_ID = "alagha_school_alerts_v1";
-    public static final String SERVICE_CHANNEL_ID = "alagha_push_service_status_v1";
+    public static final String SERVICE_CHANNEL_ID = "alagha_push_service_status_v2";
     private static final String WORK_NAME = "alagha_school_push_poll_work";
     private static final int ALARM_REQUEST_CODE = 77101;
     private static final int SERVICE_CONTENT_REQUEST_CODE = 77102;
-    private static final long ALARM_INTERVAL_CONNECTED_MS = 180_000L;
-    private static final long ALARM_INTERVAL_FALLBACK_MS = 60_000L;
+    private static final long ALARM_INTERVAL_CONNECTED_MS = 90_000L;
+    private static final long ALARM_INTERVAL_FALLBACK_MS = 45_000L;
 
     private static final Object POLL_LOCK = new Object();
+    private static volatile String lastError = "";
+
+    public static String getLastError() {
+        return lastError != null ? lastError : "";
+    }
+
+    public static void setLastError(String err) {
+        lastError = err != null ? err : "";
+    }
 
     private PushNotificationHelper() {}
 
@@ -152,6 +166,105 @@ public final class PushNotificationHelper {
         }
     }
 
+    public static boolean canScheduleExactAlarms(Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true;
+        try {
+            AlarmManager am = (AlarmManager) context.getApplicationContext().getSystemService(Context.ALARM_SERVICE);
+            return am != null && am.canScheduleExactAlarms();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public static String getDiagnosticsJson(Context context) {
+        Context appCtx = context.getApplicationContext();
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("platform", "android");
+            obj.put("hasPermission", hasNotificationPermission(appCtx));
+            obj.put("isRegistered", isEnabled(appCtx));
+            obj.put("isServiceRunning", NotificationPushService.isRunning());
+            obj.put("isSocketConnected", NotificationPushService.isSocketConnected());
+            obj.put("isIgnoringBatteryOptimizations", isIgnoringBatteryOptimizations(appCtx));
+            obj.put("canScheduleExactAlarms", canScheduleExactAlarms(appCtx));
+            obj.put("lastEventId", getLastEventId(appCtx));
+            obj.put("manufacturer", Build.MANUFACTURER != null ? Build.MANUFACTURER : "");
+            obj.put("lastError", getLastError());
+            return obj.toString();
+        } catch (Throwable ignored) {
+            return "{}";
+        }
+    }
+
+    public static void openOemBackgroundSettings(Context context) {
+        String pkg = context.getPackageName();
+        String mfr = Build.MANUFACTURER != null ? Build.MANUFACTURER.toLowerCase() : "";
+        Intent[] oemIntents;
+
+        if (mfr.contains("xiaomi") || mfr.contains("redmi") || mfr.contains("poco")) {
+            oemIntents = new Intent[]{
+                new Intent().setComponent(new ComponentName(
+                    "com.miui.securitycenter",
+                    "com.miui.permcenter.autostart.AutoStartManagementActivity"
+                )),
+                new Intent().setComponent(new ComponentName(
+                    "com.miui.powerkeeper",
+                    "com.miui.powerkeeper.ui.HiddenAppsConfigActivity"
+                )).putExtra("package_name", pkg).putExtra("package_label", BuildConfig.SCHOOL_NAME)
+            };
+        } else if (mfr.contains("huawei") || mfr.contains("honor")) {
+            oemIntents = new Intent[]{
+                new Intent().setComponent(new ComponentName(
+                    "com.huawei.systemmanager",
+                    "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"
+                )),
+                new Intent().setComponent(new ComponentName(
+                    "com.huawei.systemmanager",
+                    "com.huawei.systemmanager.optimize.process.ProtectActivity"
+                ))
+            };
+        } else if (mfr.contains("oppo") || mfr.contains("realme") || mfr.contains("oneplus")) {
+            oemIntents = new Intent[]{
+                new Intent().setComponent(new ComponentName(
+                    "com.coloros.safecenter",
+                    "com.coloros.safecenter.permission.startup.StartupAppListActivity"
+                )),
+                new Intent().setComponent(new ComponentName(
+                    "com.oplus.battery",
+                    "com.oplus.powermanager.fuelgaue.PowerUsageModelActivity"
+                ))
+            };
+        } else if (mfr.contains("vivo") || mfr.contains("iqoo")) {
+            oemIntents = new Intent[]{
+                new Intent().setComponent(new ComponentName(
+                    "com.vivo.permissionmanager",
+                    "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"
+                )),
+                new Intent().setComponent(new ComponentName(
+                    "com.iqoo.secure",
+                    "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager"
+                ))
+            };
+        } else {
+            oemIntents = new Intent[0];
+        }
+
+        for (Intent candidate : oemIntents) {
+            try {
+                candidate.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                context.startActivity(candidate);
+                return;
+            } catch (Throwable ignored) {}
+        }
+
+        try {
+            Intent details = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            details.setData(Uri.fromParts("package", pkg, null));
+            details.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(details);
+        } catch (Throwable ignored) {}
+    }
+
     public static void ensureChannel(Context context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
         Context appCtx = context.getApplicationContext();
@@ -186,7 +299,7 @@ public final class PushNotificationHelper {
             NotificationChannel svcChannel = new NotificationChannel(
                 SERVICE_CHANNEL_ID,
                 "خدمة استلام الإشعارات الفورية",
-                NotificationManager.IMPORTANCE_MIN
+                NotificationManager.IMPORTANCE_LOW
             );
             svcChannel.setDescription("إبقاء الاتصال الفوري مفعّلاً لاستلام إشعارات " + BuildConfig.SCHOOL_NAME + " حتى عند إغلاق التطبيق");
             svcChannel.setShowBadge(false);
@@ -223,20 +336,40 @@ public final class PushNotificationHelper {
             .setColor(accentColor)
             .setContentTitle(BuildConfig.SCHOOL_NAME)
             .setContentText("متصل لاستلام الإشعارات الفورية")
-            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setVisibility(NotificationCompat.VISIBILITY_SECRET)
             .setOngoing(true)
             .setSilent(true)
             .setShowWhen(false)
-            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_DEFERRED)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(contentIntent)
             .build();
     }
 
+    private static String extractTokenIdentity(String pollToken, String fallbackSlug) {
+        if (pollToken == null || pollToken.isEmpty()) return "";
+        try {
+            String[] parts = pollToken.split("\\.");
+            if (parts.length == 3) {
+                byte[] decoded = Base64.decode(parts[1], Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+                JSONObject claims = new JSONObject(new String(decoded, StandardCharsets.UTF_8));
+                return claims.optInt("school_id", 0)
+                    + ":" + claims.optString("role", "")
+                    + ":" + claims.optString("user_id", "")
+                    + ":" + claims.optString("student_id", "")
+                    + ":" + claims.optString("class_id", "")
+                    + ":" + claims.optString("teacher_id", "");
+            }
+        } catch (Throwable ignored) {}
+        return fallbackSlug != null ? fallbackSlug : "";
+    }
+
     /**
      * Persists native push registration synchronously to disk.
-     * @return true if the poll token changed (caller should reconnect active WebSocket).
+     * Compares decoded account identity rather than raw JWT string so re-syncing
+     * on app resume never wipes lastEventId or tears down a healthy WebSocket.
+     * @return true if the logged-in account identity actually changed.
      */
     public static boolean saveRegistration(
         Context context,
@@ -249,21 +382,24 @@ public final class PushNotificationHelper {
         synchronized (POLL_LOCK) {
             SharedPreferences p = prefs(context);
             String cleanToken = pollToken != null ? pollToken.trim() : "";
-            String prevToken = p.getString(KEY_POLL_TOKEN, "");
-            boolean tokenChanged = !cleanToken.equals(prevToken);
+            String cleanSlug = schoolSlug != null ? schoolSlug.trim() : BuildConfig.SCHOOL_SLUG;
+            String newIdentity = extractTokenIdentity(cleanToken, cleanSlug);
+            String prevIdentity = p.getString(KEY_ACCOUNT_IDENTITY, "");
+            boolean identityChanged = prevIdentity.isEmpty() || !newIdentity.equals(prevIdentity);
             long prevLastId = p.getLong(KEY_LAST_EVENT_ID, 0L);
-            long nextLastId = !tokenChanged
-                ? Math.max(prevLastId, lastEventId)
-                : Math.max(0L, lastEventId);
+            long nextLastId = identityChanged
+                ? Math.max(0L, lastEventId)
+                : (prevLastId > 0L ? prevLastId : Math.max(0L, lastEventId));
 
             p.edit()
                 .putBoolean(KEY_ENABLED, enabled)
                 .putString(KEY_POLL_URL, pollUrl != null ? pollUrl.trim() : "")
-                .putString(KEY_SCHOOL_SLUG, schoolSlug != null ? schoolSlug.trim() : BuildConfig.SCHOOL_SLUG)
+                .putString(KEY_SCHOOL_SLUG, cleanSlug)
                 .putString(KEY_POLL_TOKEN, cleanToken)
+                .putString(KEY_ACCOUNT_IDENTITY, newIdentity)
                 .putLong(KEY_LAST_EVENT_ID, nextLastId)
                 .commit();
-            return tokenChanged;
+            return identityChanged;
         }
     }
 
@@ -296,6 +432,7 @@ public final class PushNotificationHelper {
             prefs(context).edit()
                 .putBoolean(KEY_ENABLED, false)
                 .remove(KEY_POLL_TOKEN)
+                .remove(KEY_ACCOUNT_IDENTITY)
                 .commit();
         }
         cancelBackgroundPolling(context);
@@ -309,8 +446,11 @@ public final class PushNotificationHelper {
             Intent intent = new Intent(appCtx, NotificationPushService.class);
             intent.setAction(reconnect ? NotificationPushService.ACTION_RECONNECT : NotificationPushService.ACTION_START);
             ContextCompat.startForegroundService(appCtx, intent);
-        } catch (Throwable ignored) {
-            // Android 12-15 may restrict background FGS launches; WorkManager & AlarmManager fallback stay active
+            setLastError("");
+        } catch (Throwable err) {
+            setLastError(err.getClass().getSimpleName() + ": " + (err.getMessage() != null ? err.getMessage() : ""));
+            // Android 12-15 may restrict background FGS launches unless battery exemption is granted;
+            // WorkManager & AlarmManager fallback remain active.
         }
     }
 
@@ -365,13 +505,14 @@ public final class PushNotificationHelper {
                 .build();
             OneTimeWorkRequest req = new OneTimeWorkRequest.Builder(NotificationPollWorker.class)
                 .setConstraints(constraints)
+                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                 .build();
             WorkManager.getInstance(appCtx).enqueue(req);
         } catch (Throwable ignored) {}
     }
 
     public static void scheduleNextAlarm(Context context) {
-        long delay = NotificationPushService.isRunning()
+        long delay = (NotificationPushService.isRunning() && NotificationPushService.isSocketConnected())
             ? ALARM_INTERVAL_CONNECTED_MS
             : ALARM_INTERVAL_FALLBACK_MS;
         scheduleWatchdogAlarm(context, delay);
@@ -384,11 +525,17 @@ public final class PushNotificationHelper {
             AlarmManager am = (AlarmManager) appCtx.getSystemService(Context.ALARM_SERVICE);
             if (am == null) return;
             PendingIntent pi = buildAlarmPendingIntent(appCtx);
-            long triggerAt = SystemClock.elapsedRealtime() + Math.max(3_000L, delayMs);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+            long triggerAt = SystemClock.elapsedRealtime() + Math.max(2_000L, delayMs);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (am.canScheduleExactAlarms()) {
+                    am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                } else {
+                    am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
             } else {
-                am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                am.setExact(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
             }
         } catch (Throwable ignored) {}
     }

@@ -1,13 +1,16 @@
 package iq.edu.alagha.schoolapp;
 
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -36,9 +39,12 @@ public class NotificationPushService extends Service {
     public static final int SERVICE_NOTIFICATION_ID = 77001;
     public static final String ACTION_START = "iq.edu.alagha.schoolapp.ACTION_START_PUSH_SERVICE";
     public static final String ACTION_RECONNECT = "iq.edu.alagha.schoolapp.ACTION_RECONNECT_PUSH_SERVICE";
+    public static final String ACTION_KEEPALIVE = "iq.edu.alagha.schoolapp.ACTION_KEEPALIVE_PUSH_SERVICE";
     public static final String ACTION_STOP = "iq.edu.alagha.schoolapp.ACTION_STOP_PUSH_SERVICE";
 
     private static volatile boolean serviceRunning = false;
+    private static volatile boolean socketConnectedStatic = false;
+    private static volatile NotificationPushService activeInstance = null;
 
     private OkHttpClient httpClient;
     private ScheduledExecutorService scheduler;
@@ -47,6 +53,7 @@ public class NotificationPushService extends Service {
     private ScheduledFuture<?> backupPollFuture;
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
+    private BroadcastReceiver screenWakeReceiver;
 
     private volatile WebSocket activeSocket;
     private volatile boolean socketOpen = false;
@@ -58,10 +65,40 @@ public class NotificationPushService extends Service {
         return serviceRunning;
     }
 
+    public static boolean isSocketConnected() {
+        return serviceRunning && socketConnectedStatic;
+    }
+
+    public static void triggerKeepaliveFromAlarm(Context context) {
+        NotificationPushService svc = activeInstance;
+        if (svc == null || svc.destroyed || svc.scheduler == null || svc.scheduler.isShutdown()) {
+            PushNotificationHelper.startPushService(context, false);
+            return;
+        }
+        svc.scheduler.execute(() -> {
+            if (svc.destroyed) return;
+            WebSocket ws = svc.activeSocket;
+            if (ws != null && svc.socketOpen) {
+                try {
+                    boolean sent = ws.send("ping");
+                    if (!sent) {
+                        svc.connectWebSocket();
+                    }
+                } catch (Throwable ignored) {
+                    svc.connectWebSocket();
+                }
+            } else {
+                svc.reconnectDelayMs = 3_000L;
+                svc.connectWebSocket();
+            }
+        });
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
         destroyed = false;
+        activeInstance = this;
 
         httpClient = new OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
@@ -73,17 +110,24 @@ public class NotificationPushService extends Service {
 
         scheduler = Executors.newSingleThreadScheduledExecutor();
         registerNetworkMonitor();
+        registerScreenWakeMonitor();
     }
 
     @Override
     public int onStartCommand(@Nullable Intent intent, int flags, int startId) {
-        promoteToForeground();
+        if (!promoteToForeground()) {
+            serviceRunning = false;
+            socketConnectedStatic = false;
+            stopSelf();
+            return START_NOT_STICKY;
+        }
 
         String action = intent != null ? intent.getAction() : ACTION_START;
         if (ACTION_STOP.equals(action)
             || !PushNotificationHelper.isEnabled(this)
             || !PushNotificationHelper.hasNotificationPermission(this)) {
             serviceRunning = false;
+            socketConnectedStatic = false;
             closeSocketQuietly("Stopped");
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
             stopSelf();
@@ -91,16 +135,23 @@ public class NotificationPushService extends Service {
         }
 
         serviceRunning = true;
+        if (ACTION_KEEPALIVE.equals(action)) {
+            triggerKeepaliveFromAlarm(this);
+            return START_STICKY;
+        }
+
         boolean forceReconnect = ACTION_RECONNECT.equals(action);
         String currentToken = PushNotificationHelper.getPollToken(this);
-        if (!currentToken.equals(activeToken)) {
+        if (activeSocket == null || (!forceReconnect && activeToken.isEmpty())) {
             forceReconnect = true;
+        } else if (!currentToken.equals(activeToken)) {
+            activeToken = currentToken;
         }
 
         final boolean shouldReconnect = forceReconnect;
         scheduler.execute(() -> {
             ensurePeriodicTasks();
-            if (shouldReconnect || activeSocket == null) {
+            if (shouldReconnect || activeSocket == null || !socketOpen) {
                 reconnectDelayMs = 3_000L;
                 connectWebSocket();
             }
@@ -109,7 +160,7 @@ public class NotificationPushService extends Service {
         return START_STICKY;
     }
 
-    private void promoteToForeground() {
+    private boolean promoteToForeground() {
         try {
             int fgsType = 0;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -121,6 +172,49 @@ public class NotificationPushService extends Service {
                 PushNotificationHelper.buildServiceNotification(this),
                 fgsType
             );
+            PushNotificationHelper.setLastError("");
+            return true;
+        } catch (Throwable err) {
+            PushNotificationHelper.setLastError(
+                "FGS:" + err.getClass().getSimpleName() + ":" + (err.getMessage() != null ? err.getMessage() : "")
+            );
+            return false;
+        }
+    }
+
+    private void registerScreenWakeMonitor() {
+        try {
+            screenWakeReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (destroyed || scheduler == null || scheduler.isShutdown()) return;
+                    scheduler.execute(() -> {
+                        if (destroyed || !PushNotificationHelper.isEnabled(getApplicationContext())) return;
+                        WebSocket ws = activeSocket;
+                        if (ws != null && socketOpen) {
+                            try {
+                                if (!ws.send("ping")) {
+                                    connectWebSocket();
+                                }
+                            } catch (Throwable ignored) {
+                                connectWebSocket();
+                            }
+                        } else {
+                            reconnectDelayMs = 3_000L;
+                            connectWebSocket();
+                        }
+                        PushNotificationHelper.pollServerOnce(getApplicationContext());
+                    });
+                }
+            };
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(Intent.ACTION_SCREEN_ON);
+            filter.addAction(Intent.ACTION_USER_PRESENT);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenWakeReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(screenWakeReceiver, filter);
+            }
         } catch (Throwable ignored) {}
     }
 
@@ -194,16 +288,40 @@ public class NotificationPushService extends Service {
             .url(wsUrl)
             .header("Authorization", "Bearer " + token)
             .header("X-School-Slug", slug)
-            .header("User-Agent", "AlaghaNativeApp/3.0 (Android)")
+            .header("User-Agent", "AlaghaNativeApp/3.1 (Android)")
             .build();
 
+        // Briefly hold a partial wake lock during handshake so Doze doesn't stall TLS setup
+        PowerManager.WakeLock connectLock = null;
+        try {
+            PowerManager pm = (PowerManager) appCtx.getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                connectLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "alagha:ws_connect");
+                connectLock.setReferenceCounted(false);
+                connectLock.acquire(8_000L);
+            }
+        } catch (Throwable ignored) {}
+        final PowerManager.WakeLock handshakeLock = connectLock;
+
         socketOpen = false;
+        socketConnectedStatic = false;
         activeSocket = httpClient.newWebSocket(req, new WebSocketListener() {
+            private void releaseHandshakeLock() {
+                if (handshakeLock != null && handshakeLock.isHeld()) {
+                    try {
+                        handshakeLock.release();
+                    } catch (Throwable ignored) {}
+                }
+            }
+
             @Override
             public void onOpen(@NonNull WebSocket webSocket, @NonNull Response response) {
+                releaseHandshakeLock();
                 if (webSocket != activeSocket) return;
                 socketOpen = true;
+                socketConnectedStatic = true;
                 reconnectDelayMs = 3_000L;
+                PushNotificationHelper.setLastError("");
             }
 
             @Override
@@ -221,8 +339,10 @@ public class NotificationPushService extends Service {
 
             @Override
             public void onClosed(@NonNull WebSocket webSocket, int code, @NonNull String reason) {
+                releaseHandshakeLock();
                 if (webSocket != activeSocket) return;
                 socketOpen = false;
+                socketConnectedStatic = false;
                 activeSocket = null;
                 if (!destroyed && code != 1000 && PushNotificationHelper.isEnabled(getApplicationContext())) {
                     scheduleReconnect();
@@ -231,8 +351,10 @@ public class NotificationPushService extends Service {
 
             @Override
             public void onFailure(@NonNull WebSocket webSocket, @NonNull Throwable t, @Nullable Response response) {
+                releaseHandshakeLock();
                 if (webSocket != activeSocket) return;
                 socketOpen = false;
+                socketConnectedStatic = false;
                 activeSocket = null;
                 Context ctx = getApplicationContext();
                 if (response != null && response.code() == 401) {
@@ -241,10 +363,13 @@ public class NotificationPushService extends Service {
                     stopSelf();
                     return;
                 }
+                if (t != null) {
+                    PushNotificationHelper.setLastError("WS:" + t.getClass().getSimpleName());
+                }
                 if (!destroyed && PushNotificationHelper.isEnabled(ctx)) {
                     // Quick HTTP catch-up while waiting to reconnect WebSocket
                     if (scheduler != null && !scheduler.isShutdown()) {
-                        scheduler.schedule(() -> PushNotificationHelper.pollServerOnce(ctx), 4, TimeUnit.SECONDS);
+                        scheduler.schedule(() -> PushNotificationHelper.pollServerOnce(ctx), 3, TimeUnit.SECONDS);
                     }
                     scheduleReconnect();
                 }
@@ -294,6 +419,7 @@ public class NotificationPushService extends Service {
 
     private synchronized void closeSocketQuietly(String reason) {
         socketOpen = false;
+        socketConnectedStatic = false;
         WebSocket ws = activeSocket;
         activeSocket = null;
         if (ws != null) {
@@ -312,8 +438,8 @@ public class NotificationPushService extends Service {
         super.onTaskRemoved(rootIntent);
         Context appCtx = getApplicationContext();
         if (PushNotificationHelper.isEnabled(appCtx) && PushNotificationHelper.hasNotificationPermission(appCtx)) {
-            // Ensure watchdog fires promptly if OEM kills task on swipe-away from Recents
-            PushNotificationHelper.scheduleWatchdogAlarm(appCtx, 4_000L);
+            // Ensure watchdog fires immediately if OEM kills task on swipe-away from Recents
+            PushNotificationHelper.scheduleWatchdogAlarm(appCtx, 2_000L);
             PushNotificationHelper.enqueueImmediateCatchupWork(appCtx);
         }
     }
@@ -322,11 +448,21 @@ public class NotificationPushService extends Service {
     public void onDestroy() {
         destroyed = true;
         serviceRunning = false;
+        socketConnectedStatic = false;
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
         cancelReconnectTimer();
         if (heartbeatFuture != null) heartbeatFuture.cancel(false);
         if (backupPollFuture != null) backupPollFuture.cancel(false);
         closeSocketQuietly("Service destroyed");
 
+        if (screenWakeReceiver != null) {
+            try {
+                unregisterReceiver(screenWakeReceiver);
+            } catch (Throwable ignored) {}
+            screenWakeReceiver = null;
+        }
         if (connectivityManager != null && networkCallback != null) {
             try {
                 connectivityManager.unregisterNetworkCallback(networkCallback);
@@ -345,7 +481,8 @@ public class NotificationPushService extends Service {
 
         Context appCtx = getApplicationContext();
         if (PushNotificationHelper.isEnabled(appCtx) && PushNotificationHelper.hasNotificationPermission(appCtx)) {
-            PushNotificationHelper.scheduleWatchdogAlarm(appCtx, 15_000L);
+            PushNotificationHelper.scheduleWatchdogAlarm(appCtx, 5_000L);
+            PushNotificationHelper.enqueueImmediateCatchupWork(appCtx);
         }
         super.onDestroy();
     }
