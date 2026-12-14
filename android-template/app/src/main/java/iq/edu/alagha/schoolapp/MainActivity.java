@@ -55,7 +55,9 @@ import androidx.core.view.WindowInsetsControllerCompat;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -189,7 +191,7 @@ public class MainActivity extends AppCompatActivity {
         settings.setDisplayZoomControls(false);
         settings.setUseWideViewPort(true);
         settings.setLoadWithOverviewMode(true);
-        settings.setUserAgentString(settings.getUserAgentString() + " AlaghaNativeApp/4.0 (Android)");
+        settings.setUserAgentString(settings.getUserAgentString() + " AlaghaNativeApp/4.1 (Android)");
 
         PushNotificationHelper.ensureChannel(this);
         PushNotificationHelper.fetchFcmTokenAsync(this, token -> {
@@ -340,7 +342,7 @@ public class MainActivity extends AppCompatActivity {
         });
 
         String startUrl = resolveStartUrl(getIntent());
-        webView.loadUrl(startUrl);
+        loadFreshUrl(startUrl, false);
     }
 
     @Override
@@ -349,7 +351,7 @@ public class MainActivity extends AppCompatActivity {
         setIntent(intent);
         String url = resolveStartUrl(intent);
         if (webView != null && url != null && !url.isEmpty()) {
-            webView.loadUrl(url);
+            loadFreshUrl(url, false);
         }
     }
 
@@ -380,6 +382,7 @@ public class MainActivity extends AppCompatActivity {
             }
         }
         dispatchJsCustomEvent("alagha-native-push-state-refresh");
+        dispatchJsCustomEvent("alagha-native-app-resumed");
     }
 
     @Override
@@ -622,6 +625,63 @@ public class MainActivity extends AppCompatActivity {
         public void openNotificationSettings() {
             runOnUiThread(MainActivity.this::openAppNotificationSettings);
         }
+
+        @JavascriptInterface
+        public void clearWebCache() {
+            runOnUiThread(() -> {
+                if (webView != null) {
+                    try {
+                        // Clears HTTP disk/RAM cache ONLY; cookies, localStorage, and push prefs remain untouched
+                        webView.clearCache(true);
+                    } catch (Throwable ignored) {}
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void reloadFresh(String targetUrl) {
+            runOnUiThread(() -> loadFreshUrl(targetUrl, true));
+        }
+
+        @JavascriptInterface
+        public int getNativeVersionCode() {
+            return BuildConfig.VERSION_CODE;
+        }
+
+        @JavascriptInterface
+        public String getNativeVersionName() {
+            return BuildConfig.VERSION_NAME;
+        }
+    }
+
+    private String sanitizeSchoolUrl(String rawUrl) {
+        if (rawUrl != null && !rawUrl.trim().isEmpty()) {
+            String trimmed = rawUrl.trim();
+            if (trimmed.startsWith("/")) {
+                return "https://" + BuildConfig.SCHOOL_HOST + trimmed;
+            }
+            try {
+                Uri parsed = Uri.parse(trimmed);
+                if (("https".equalsIgnoreCase(parsed.getScheme()) || "http".equalsIgnoreCase(parsed.getScheme()))
+                    && BuildConfig.SCHOOL_HOST.equalsIgnoreCase(parsed.getHost())) {
+                    return trimmed;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return BuildConfig.SCHOOL_URL;
+    }
+
+    private void loadFreshUrl(String rawUrl, boolean clearHttpCache) {
+        if (webView == null) return;
+        if (clearHttpCache) {
+            try {
+                webView.clearCache(true);
+            } catch (Throwable ignored) {}
+        }
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Cache-Control", "no-cache, no-store, must-revalidate");
+        headers.put("Pragma", "no-cache");
+        webView.loadUrl(sanitizeSchoolUrl(rawUrl), headers);
     }
 
     private String resolveStartUrl(Intent intent) {
@@ -788,9 +848,7 @@ public class MainActivity extends AppCompatActivity {
         retry.setLayoutParams(btnLp);
         retry.setOnClickListener(v -> {
             errorOverlay.setVisibility(View.GONE);
-            if (webView != null) {
-                webView.loadUrl(BuildConfig.SCHOOL_URL);
-            }
+            loadFreshUrl(BuildConfig.SCHOOL_URL, true);
         });
         layout.addView(retry);
 

@@ -57,7 +57,7 @@ final class SchoolWebViewController: UIViewController, WKNavigationDelegate, WKU
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue(slug, forHTTPHeaderField: "X-School-Slug")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.setValue("AlaghaNativeApp/3.0 (iOS)", forHTTPHeaderField: "User-Agent")
+        req.setValue("AlaghaNativeApp/3.1 (iOS)", forHTTPHeaderField: "User-Agent")
 
         URLSession.shared.dataTask(with: req) { data, response, _ in
             guard let http = response as? HTTPURLResponse else {
@@ -130,6 +130,10 @@ final class SchoolWebViewController: UIViewController, WKNavigationDelegate, WKU
     @objc private func handleAppBecameActive() {
         refreshPermissionAndStartPolling()
         pollServerOnce()
+        webView?.evaluateJavaScript(
+            "window.dispatchEvent(new CustomEvent('alagha-native-app-resumed'));",
+            completionHandler: nil
+        )
     }
 
     private func getOrCreateDeviceId() -> String {
@@ -146,16 +150,20 @@ final class SchoolWebViewController: UIViewController, WKNavigationDelegate, WKU
         config.websiteDataStore = .default()
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
-        config.applicationNameForUserAgent = "AlaghaNativeApp/3.0 (iOS)"
+        config.applicationNameForUserAgent = "AlaghaNativeApp/3.1 (iOS)"
 
         let deviceId = getOrCreateDeviceId()
         let isReg = prefs.bool(forKey: Self.kPushEnabled)
+        let bundleVerStr = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "1"
+        let bundleVerCode = Int(bundleVerStr) ?? 1
         let initJs = """
         window.__alaghaIosPushState = {
           platform: 'ios',
           deviceId: '\(deviceId)',
           hasPermission: false,
-          isRegistered: \(isReg ? "true" : "false")
+          isRegistered: \(isReg ? "true" : "false"),
+          supportsLiveCacheReload: true,
+          nativeVersionCode: \(bundleVerCode)
         };
         """
         let userScript = WKUserScript(source: initJs, injectionTime: .atDocumentStart, forMainFrameOnly: true)
@@ -252,19 +260,44 @@ final class SchoolWebViewController: UIViewController, WKNavigationDelegate, WKU
         }
     }
 
+    private func makeFreshRequest(url: URL) -> URLRequest {
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        req.setValue("no-cache, no-store, must-revalidate", forHTTPHeaderField: "Cache-Control")
+        req.setValue("no-cache", forHTTPHeaderField: "Pragma")
+        return req
+    }
+
+    private func resolveAllowedSchoolURL(_ rawTarget: String?) -> URL? {
+        let trimmed = (rawTarget ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("/") {
+            return URL(string: "https://\(SchoolConfig.schoolHost)\(trimmed)")
+        }
+        if let candidate = URL(string: trimmed),
+           let scheme = candidate.scheme?.lowercased(),
+           (scheme == "https" || scheme == "http"),
+           (candidate.host ?? "").lowercased() == SchoolConfig.schoolHost.lowercased() {
+            return candidate
+        }
+        return URL(string: SchoolConfig.schoolURL)
+    }
+
+    private func clearHttpCacheOnly(completion: (() -> Void)? = nil) {
+        // Clears HTTP/fetch caches ONLY; preserves Cookies, LocalStorage, SessionStorage, and user login
+        let cacheTypes: Set<String> = [
+            WKWebsiteDataTypeDiskCache,
+            WKWebsiteDataTypeMemoryCache,
+            WKWebsiteDataTypeFetchCache
+        ]
+        WKWebsiteDataStore.default().removeData(ofTypes: cacheTypes, modifiedSince: .distantPast) {
+            DispatchQueue.main.async {
+                completion?()
+            }
+        }
+    }
+
     func navigateToPathOrURL(_ rawTarget: String) {
-        let trimmed = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
-        let fullStr: String
-        if trimmed.hasPrefix("https://") || trimmed.hasPrefix("http://") {
-            fullStr = trimmed
-        } else if trimmed.hasPrefix("/") {
-            fullStr = "https://\(SchoolConfig.schoolHost)\(trimmed)"
-        } else {
-            fullStr = SchoolConfig.schoolURL
-        }
-        if let url = URL(string: fullStr) {
-            webView?.load(URLRequest(url: url))
-        }
+        guard let url = resolveAllowedSchoolURL(rawTarget) else { return }
+        webView?.load(makeFreshRequest(url: url))
     }
 
     // MARK: - WKScriptMessageHandler
@@ -330,6 +363,16 @@ final class SchoolWebViewController: UIViewController, WKNavigationDelegate, WKU
         case "openSettings":
             if let settingsUrl = URL(string: UIApplication.openSettingsURLString) {
                 UIApplication.shared.open(settingsUrl, options: [:], completionHandler: nil)
+            }
+
+        case "clearWebCache":
+            clearHttpCacheOnly()
+
+        case "reloadFresh":
+            let targetUrlStr = body["url"] as? String
+            clearHttpCacheOnly { [weak self] in
+                guard let self = self, let url = self.resolveAllowedSchoolURL(targetUrlStr) else { return }
+                self.webView?.load(self.makeFreshRequest(url: url))
             }
 
         default:
@@ -443,12 +486,14 @@ final class SchoolWebViewController: UIViewController, WKNavigationDelegate, WKU
 
     @objc private func handleRetry() {
         errorOverlay.isHidden = true
-        loadSchoolURL()
+        clearHttpCacheOnly { [weak self] in
+            self?.loadSchoolURL()
+        }
     }
 
     private func loadSchoolURL() {
         guard let url = URL(string: SchoolConfig.schoolURL) else { return }
-        webView.load(URLRequest(url: url))
+        webView.load(makeFreshRequest(url: url))
     }
 
     private func hideSplash() {
